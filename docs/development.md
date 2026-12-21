@@ -1,0 +1,90 @@
+# 开发、测试与打包
+
+[返回首页](../README.md) · [架构](architecture.md) · [贡献指南](../CONTRIBUTING.md)
+
+以下命令均在项目根目录执行。需要 macOS 14 或更高版本和带 Swift 6 工具链的 Xcode。
+
+## 日常检查
+
+```sh
+./scripts/lint.sh
+```
+
+[检查脚本](../scripts/lint.sh)会检查无障碍访问、合成事件、日志和常见密钥格式，随后将 Swift 警告视为错误运行单元测试，最后只编译两个独立探针。无需提供模型密钥。只检查静态规则可用 `./scripts/lint.sh --static`，只运行某个测试可用：
+
+```sh
+swift test --filter urlShortenerStripsTrackingNoiseAndPreservesMeaningfulParams
+```
+
+[GitHub Actions 工作流](../.github/workflows/ci.yml)在拉取请求、推送到 main 或手动触发时运行完整检查，用临时签名构建应用并核对许可证。工作流不执行真实桌面任务，也不需要模型密钥。
+
+## 本地构建
+
+```sh
+./build.sh .build/app
+open .build/app/Duplix.app
+```
+
+[构建脚本](../build.sh)会替换输出目录中的同名 Duplix.app。默认构建当前架构，可用 `DUPLIX_ARCH=universal` 构建通用版本，也接受 `arm64` 和 `x86_64`。默认会查找本机可用的签名身份，找不到时使用临时签名。以下命令可显式使用临时签名验证打包，不会执行公证或发布：
+
+```sh
+DUPLIX_SIGNING_IDENTITY=- ./build.sh .build/check
+cmp LICENSE .build/check/Duplix.app/Contents/Resources/LICENSE
+```
+
+## 按需手动验证
+
+### 悬浮面板
+
+先退出正在运行的 Duplix。下列命令会打开测试面板，检查拖动、焦点、结果卡片和历史窗口。测试历史使用临时目录。
+
+```sh
+.build/app/Duplix.app/Contents/MacOS/Duplix --panel-test
+```
+
+### 真实键鼠交互
+
+[交互探针](../Tests/Interaction/Probe.swift)会在测试窗口中实际移动光标、点击和输入。只在可控桌面运行，先给终端授予辅助功能和屏幕录制权限。启动后等待结束，期间不要操作键鼠。
+
+```sh
+Tests/Interaction/run.sh
+```
+
+### 模型联调
+
+以下测试会请求真实模型服务，可能计费。先在当前进程环境中安全提供对应密钥，避免把真实值写进脚本或命令历史。
+
+| `DUPLIX_SERVICE` | 对应环境变量 |
+| --- | --- |
+| `gemini` | `GEMINI_API_KEY` 或 `GOOGLE_API_KEY` |
+| `qwen` | `DASHSCOPE_API_KEY` |
+| `openai` | `OPENAI_API_KEY` |
+| `deepseek` | `DEEPSEEK_API_KEY` |
+
+[联调程序](../Tests/Live/Live.swift)优先读取 `DUPLIX_API_KEY`。测试多个服务时，请检查通用密钥是否仍在环境中，避免发往错误的服务。可用 `DUPLIX_MODEL` 指定模型，用 `DUPLIX_REGION`、`DUPLIX_WORKSPACE` 配置 Qwen，或用 `DUPLIX_EFFORT` 配置 DeepSeek。
+
+`--ping` 测试文字往返，`--tool-ping` 使用合成画面和模拟动作。两者都不读取或操作真实桌面。
+
+```sh
+DUPLIX_SERVICE=gemini Tests/Live/run.sh --ping
+DUPLIX_SERVICE=deepseek Tests/Live/run.sh --tool-ping
+```
+
+**直接传入任务文本会读取真实桌面并执行键鼠操作。** 命令行程序不会显示应用里的首次确认面板。需要本机确认的操作会被拒绝，任务随即停止。如需批准，请改用桌面应用。只在隔离的测试桌面上运行，事先关闭敏感窗口。若设置了 `DUPLIX_TRACE_DIR`，记录会写入指定目录，详见[隐私说明](privacy.md)。
+
+```sh
+DUPLIX_SERVICE=deepseek Tests/Live/run.sh "读出当前测试通知的活动时间和地点，不要操作其他应用。"
+```
+
+## 打包源码
+
+先检查 `git status --short` 和 `git ls-files`。确认密钥、签名材料、运行历史和私人截图未列入提交。以下命令需要已有提交，只打包当前提交的文件。未提交的修改不会进入压缩包。
+
+```sh
+mkdir -p dist
+git archive --format=zip --prefix=Duplix/ --output=dist/Duplix-source.zip HEAD
+unzip -t dist/Duplix-source.zip
+unzip -l dist/Duplix-source.zip
+```
+
+解压后在干净目录运行一次 `./scripts/lint.sh`，确认不依赖本地构建缓存或未提交文件。

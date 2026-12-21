@@ -1,0 +1,333 @@
+import Foundation
+import Security
+import DuplixCore
+
+enum Failure: Error {
+    case key, connection, protocolError, interrupted, limit, permissions
+    case timeout(String)
+    case stalled(String)
+    case unsupportedVoice
+    case server(ServiceIssue)
+
+    static func userMessage(_ error: Error) -> String {
+        switch error {
+        case Failure.permissions: "需要辅助功能与屏幕录制权限，请在系统设置中授权。"
+        case Failure.limit: "已到单次任务时长上限，已停止。"
+        case Failure.key: "请先在模型设置中填写 API Key"
+        case Failure.interrupted, is CancellationError: "已停止"
+        case Failure.timeout(let message): message
+        case Failure.stalled(let message): message
+        case Failure.unsupportedVoice: "当前模型暂不支持语音输入，请使用文字输入。"
+        case Failure.server(let issue): issue.message
+        case let urlError as URLError:
+            switch urlError.code {
+            case .notConnectedToInternet, .networkConnectionLost: "网络未连接或已断开，请检查网络或代理。"
+            case .timedOut: "连接超时，请检查网络、代理或服务可用性。"
+            case .cannotFindHost, .dnsLookupFailed: "无法解析模型服务地址，请检查网络或地域配置。"
+            case .cannotConnectToHost, .secureConnectionFailed: "无法连接到模型服务，请检查网络或代理。"
+            case .userAuthenticationRequired, .badServerResponse: "模型服务拒绝连接，请检查 API Key 和模型 ID。"
+            default: "网络连接中断，请检查服务、代理与模型配置。"
+            }
+        default: "连接中断或响应不兼容，请检查服务和模型"
+        }
+    }
+}
+
+/// Never retain arbitrary response bodies, error codes or provider messages in
+/// a user-facing error. They may echo credentials or private request content.
+enum ServiceIssue: Equatable {
+    case blocked, unauthorized, rateLimit, unavailable, invalidRequest, incomplete, unknown
+
+    init(code: String?, status: Int? = nil) {
+        switch code {
+        case "data_inspection_failed", "content_filter": self = .blocked
+        case "invalid_api_key", "authentication_error": self = .unauthorized
+        case "rate_limit_exceeded", "insufficient_quota": self = .rateLimit
+        case "incomplete": self = .incomplete
+        default:
+            switch status ?? 0 {
+            case 401, 403: self = .unauthorized
+            case 429: self = .rateLimit
+            case 400, 404, 422: self = .invalidRequest
+            case 500...599: self = .unavailable
+            default: self = .unknown
+            }
+        }
+    }
+
+    var message: String {
+        switch self {
+        case .blocked: "当前画面或内容被模型服务的安全审核拦截，已停止。"
+        case .unauthorized: "模型服务拒绝访问，请检查 API Key 和账户权限。"
+        case .rateLimit: "请求过于频繁或额度不足，请检查配额后重试。"
+        case .unavailable: "模型服务暂时不可用，请稍后重试。"
+        case .invalidRequest: "模型服务无法处理请求，请检查模型 ID 和配置。"
+        case .incomplete: "模型响应未完成，请缩短任务后重试。"
+        case .unknown: "模型服务返回错误，请检查配置或稍后重试。"
+        }
+    }
+}
+
+/// Credentials are keyed by endpoint and model so a key never follows a changed destination.
+enum Vault {
+    static func account(_ profile: Profile) throws -> String {
+        guard let url = profile.endpoint else { throw Failure.key }
+        return url.absoluteString + "#" + profile.model
+    }
+    static func query(_ account: String) -> Object {
+        [kSecClass as String:kSecClassGenericPassword,
+         kSecAttrService as String:"app.duplix.mac",
+         kSecAttrAccount as String:account,
+         kSecAttrSynchronizable as String:false]
+    }
+    static func secret(_ account: String) throws -> String {
+        var q = query(account)
+        q[kSecReturnData as String] = true
+        var value: CFTypeRef?
+        guard SecItemCopyMatching(q as CFDictionary, &value) == errSecSuccess,
+              let data = value as? Data, let key = String(data:data, encoding:.utf8) else { throw Failure.key }
+        return key
+    }
+    static func forget(_ account: String) throws {
+        let result = SecItemDelete(query(account) as CFDictionary)
+        guard result == errSecSuccess || result == errSecItemNotFound else { throw Failure.key }
+    }
+    static func save(_ key: String, for account: String) throws {
+        guard !key.isEmpty, !key.contains(where: { $0.isWhitespace }) else { throw Failure.key }
+        var q = query(account)
+        let data = Data(key.utf8)
+        let result = SecItemUpdate(q as CFDictionary, [kSecValueData as String:data] as CFDictionary)
+        if result == errSecItemNotFound {
+            q[kSecValueData as String] = data
+            guard SecItemAdd(q as CFDictionary,nil) == errSecSuccess else { throw Failure.key }
+        } else if result != errSecSuccess { throw Failure.key }
+    }
+}
+
+private final class NoRedirect: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
+/// Call IDs are unique for the entire session, across all packets.
+struct EventValidator {
+    private var calls = Set<String>()
+
+    mutating func validate(_ events: [Event]) throws -> [Event] {
+        for event in events {
+            switch event {
+            case .tools(let items):
+                for item in items where !calls.insert(item.id).inserted { throw Failure.protocolError }
+            case .failed(let code, let message):
+                if code != nil || message != nil { throw Failure.server(ServiceIssue(code: code)) }
+                throw Failure.protocolError
+            case .interrupted: throw Failure.interrupted
+            default: break
+            }
+        }
+        return events
+    }
+}
+
+private func makeSession(configuration: URLSessionConfiguration? = nil) -> URLSession {
+    let config = configuration ?? .ephemeral
+    config.urlCache = nil
+    config.httpCookieStorage = nil
+    config.urlCredentialStorage = nil
+    return URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
+}
+
+@MainActor protocol Conversation: AnyObject {
+    var wire: Wire { get }
+    func send(_ events: [Object]) async throws
+    func next() async throws -> [Event]
+    func setup(_ prompt: String, tools: [Object]) async throws
+    func close()
+}
+
+extension Conversation {
+    /// Bounds any blocking transport wait so stalled connections cannot hang forever.
+    func awaiting<T>(_ limit: Duration, onTimeout: Failure, _ body: @MainActor () async throws -> T) async throws -> T {
+        var timedOut = false
+        let watchdog = Task { @MainActor in
+            try? await Task.sleep(for: limit)
+            guard !Task.isCancelled else { return }
+            timedOut = true
+            self.close()
+        }
+        defer { watchdog.cancel() }
+        do {
+            let result = try await body()
+            if timedOut { throw onTimeout }
+            return result
+        } catch {
+            if timedOut { throw onTimeout }
+            throw error
+        }
+    }
+
+    func testRoundTrip() async throws {
+        let error = Failure.timeout("连接测试超时，请检查网络、代理或 API Key 设置。")
+        try await awaiting(wire.profile.service.isRealtime ? .seconds(15) : .seconds(30), onTimeout: error) {
+            try await setup("Reply briefly.", tools: [])
+            try await send(wire.text("Reply with OK"))
+            while true {
+                for event in try await next() {
+                    if case .end = event { return }
+                }
+                try Task.checkCancellation()
+            }
+        }
+    }
+}
+
+@MainActor
+final class Transport: Conversation {
+    let wire: Wire
+    private let session: URLSession
+    private let socket: URLSessionWebSocketTask
+    private var validator = EventValidator()
+
+    static func connect(profile: Profile, key: String) throws -> Conversation {
+        if profile.service.isRealtime {
+            return try Transport(profile: profile, key: key)
+        }
+        return try ResponsesTransport(profile: profile, key: key)
+    }
+
+    init(profile: Profile, key: String) throws {
+        guard let url = profile.endpoint, !key.isEmpty, !key.contains(where: { $0.isWhitespace }) else { throw Failure.key }
+        var request = URLRequest(url:url, timeoutInterval: 8)
+        if profile.service == .gemini { request.setValue(key, forHTTPHeaderField:"x-goog-api-key") }
+        else { request.setValue("Bearer " + key, forHTTPHeaderField:"Authorization") }
+        wire = Wire(profile)
+        session = makeSession()
+        socket = session.webSocketTask(with:request)
+        socket.maximumMessageSize = 2_000_000
+        socket.resume()
+    }
+
+    func close() {
+        socket.cancel(with:.goingAway, reason:nil)
+        session.invalidateAndCancel()
+    }
+
+    func send(_ events: [Object]) async throws {
+        for event in events {
+            try Task.checkCancellation()
+            let data = try JSONSerialization.data(withJSONObject:event)
+            try await socket.send(.string(String(decoding:data, as:UTF8.self)))
+        }
+    }
+
+    func next() async throws -> [Event] {
+        try Task.checkCancellation()
+        let data: Data
+        switch try await socket.receive() {
+        case .string(let text): data = Data(text.utf8)
+        case .data(let bytes): data = bytes
+        @unknown default: throw Failure.protocolError
+        }
+        guard let object = try JSONSerialization.jsonObject(with:data) as? Object else { throw Failure.protocolError }
+        return try validator.validate(wire.decode(object))
+    }
+
+    func setup(_ prompt: String, tools: [Object]) async throws {
+        try await send([wire.setup(instructions:prompt, functions:tools)])
+        while true {
+            for event in try await next() {
+                if case .ready = event { return }
+                throw Failure.protocolError
+            }
+        }
+    }
+}
+
+/// Stateless HTTP Responses API transport (e.g. DeepSeek `deepseek-flash`).
+/// Accumulates full conversation history locally—including `reasoning` and `function_call`
+/// output items—so multi-turn tool loops preserve reasoning state and hit server prefix caching.
+@MainActor
+final class ResponsesTransport: Conversation {
+    let wire: Wire
+    private let url: URL
+    private let key: String
+    private let session: URLSession
+    private var baseRequest: Object = [:]
+    private var history: [Object] = []
+    private var validator = EventValidator()
+    private var closed = false
+
+    init(profile: Profile, key: String, configuration: URLSessionConfiguration? = nil) throws {
+        guard let url = profile.endpoint, !key.isEmpty, !key.contains(where: { $0.isWhitespace }) else {
+            throw Failure.key
+        }
+        self.url = url
+        self.key = key
+        self.wire = Wire(profile)
+        session = makeSession(configuration: configuration)
+    }
+
+    func close() {
+        closed = true
+        session.invalidateAndCancel()
+    }
+
+    func setup(_ prompt: String, tools: [Object]) async throws {
+        try Task.checkCancellation()
+        guard !closed else { throw Failure.interrupted }
+        baseRequest = wire.setup(instructions: prompt, functions: tools)
+    }
+
+    func send(_ events: [Object]) async throws {
+        try Task.checkCancellation()
+        guard !closed else { throw Failure.interrupted }
+        history.append(contentsOf: events)
+    }
+
+    func next() async throws -> [Event] {
+        try Task.checkCancellation()
+        guard !closed else { throw Failure.interrupted }
+        history = Wire.compactResponsesInput(history)
+        var body = baseRequest
+        body["input"] = history
+        let payload = try JSONSerialization.data(withJSONObject: body)
+        var request = URLRequest(url: url, timeoutInterval: 120)
+        request.httpMethod = "POST"
+        request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = payload
+
+        let (data, response) = try await fetchWithRetry(request)
+        guard let http = response as? HTTPURLResponse else { throw Failure.connection }
+        let object = (try? JSONSerialization.jsonObject(with: data)) as? Object
+
+        if !(200...299).contains(http.statusCode) {
+            let code = (object?["error"] as? Object)?["code"] as? String
+            throw Failure.server(ServiceIssue(code: code, status: http.statusCode))
+        }
+
+        guard let object else { throw Failure.protocolError }
+        let events = try validator.validate(wire.decode(object))
+        if let output = object["output"] as? [Object] {
+            history.append(contentsOf: output)
+        }
+        return events
+    }
+
+    private func fetchWithRetry(_ request: URLRequest) async throws -> (Data, URLResponse) {
+        let retryable: Set<Int> = [429, 500, 502, 503, 504]
+        for attempt in 0..<2 {
+            try Task.checkCancellation()
+            guard !closed else { throw Failure.interrupted }
+            let result = try await session.data(for: request)
+            if let http = result.1 as? HTTPURLResponse, retryable.contains(http.statusCode), attempt == 0 {
+                try await Task.sleep(for: .seconds(1))
+                continue
+            }
+            return result
+        }
+        throw Failure.connection
+    }
+}

@@ -1,0 +1,443 @@
+import SwiftUI
+import AVFoundation
+import DuplixCore
+
+@MainActor final class Assistant: ObservableObject {
+    @Published var profile: Profile {
+        didSet {
+            guard oldValue != profile else { return }
+            if oldValue.service != profile.service || oldValue.region != profile.region ||
+                oldValue.model != profile.model || oldValue.workspace != profile.workspace {
+                secret = ""
+            }
+            if config { status = "" }
+        }
+    }
+    @Published var config = false
+    @Published var secret = "" { didSet { if config { status = "" } } }
+    @Published var minutes = UserDefaults.standard.object(forKey: "duplix.minutes") as? Int ?? 10 {
+        didSet { UserDefaults.standard.set(minutes, forKey: "duplix.minutes") }
+    }
+    @Published var draft = "" { didSet { lastInput = Date() } }
+    @Published var question = ""
+    @Published var answer = ""
+    @Published var status = ""
+    @Published var busy = false
+    @Published var recording = false
+    @Published var continuous = false
+    @Published var speak = false
+    /// A question from the model that waits for the user.
+    @Published var prompt = ""
+    @Published private(set) var consentNeeded = false
+    @Published private(set) var awaitingLocalApproval = false
+    private var approval: CheckedContinuation<Bool, Never>?
+    private var pendingRecipient: String?
+    private let consentStore: UserDefaults
+    static let consentKey = "duplix.approvedRecipient.v2"
+
+    // Only the last recipient is approved. The legacy Boolean never grants access.
+    var recipient: String? { profile.recipient }
+
+    var hasConsent: Bool {
+        guard let recipient else { return false }
+        return consentStore.string(forKey: Self.consentKey) == recipient
+    }
+    @Published var elapsed = 0
+    private var startedAt: Date?
+    private(set) var lastTextGoal = ""
+
+    var canRetry: Bool {
+        !busy && !recording && !config && !status.isEmpty && !lastTextGoal.isEmpty
+    }
+
+    var showHistory: (() -> Void)?
+    var hidePanel: (() -> Void)?
+    var quitApp: (() -> Void)?
+    var historyStore = RunStore.local
+    var historyEnabled: () -> Bool = { UserDefaults.standard.bool(forKey: "duplix.history") }
+    private var history: RunRecorder?
+
+    private func endHistory(_ state: String, _ message: String) {
+        let id = epoch
+        history?.end(state, message) { [weak self] in
+            guard let self, self.epoch == id else { return }
+            self.status = [self.status, "运行历史保存失败"].filter { !$0.isEmpty }.joined(separator: " · ")
+        }
+        history = nil
+    }
+
+    var resizePanel: ((CGFloat) -> Void)?
+    var showPointer: ((CGPoint?) -> Void)?
+    var showResults: ((ResultCard?) -> Void)?
+    /// Give keyboard focus back to the user's app before Duplix types.
+    var yieldFocus: (() -> Void)?
+    /// Checks whether a global Quartz coordinate falls inside Duplix's own floating windows.
+    var overlayContains: ((CGPoint) -> Bool)?
+    /// Temporarily makes Duplix's floating windows click-through during synthetic pointer actions.
+    var setOverlayPassThrough: ((Bool) -> Void)?
+
+    let interruption = InputInterruption()
+    let sharedPointer = SharedPointerState()
+    private let mic = Microphone()
+    private let speaker = AVSpeechSynthesizer()
+    private let connect: @MainActor (Profile, String?) throws -> Conversation
+    private let hands: Hands
+    private let desktop: Desktop?
+    private let eyes: Eyes
+    private let permitted: () -> Bool
+    private var task: Task<Void, Never>?
+    private var connection: Conversation?
+    private var activeOperator: Operator?
+    private var micTimeout: Task<Void, Never>?
+    private var reply: CheckedContinuation<String?, Never>?
+    private var pending: Input?
+    private var epoch = UUID()
+    private var requesting = false
+    private var lastInput = Date()
+
+    init(connect: @escaping @MainActor (Profile, String?) throws -> Conversation = { profile, draft in
+             try Transport.connect(profile: profile, key: draft ?? Vault.secret(Vault.account(profile)))
+         },
+         hands: Hands? = nil, eyes: Eyes? = nil, consentStore: UserDefaults = .standard,
+         permitted: @escaping () -> Bool = { AXIsProcessTrusted() && CGPreflightScreenCaptureAccess() }) {
+        self.connect = connect
+        self.consentStore = consentStore
+        let sharedAccessibility = AccessibilityContext()
+        if let hands {
+            self.hands = hands
+            self.desktop = nil
+        } else {
+            let desktop = Desktop(sharedPointer: sharedPointer, accessibility: sharedAccessibility)
+            self.hands = desktop
+            self.desktop = desktop
+        }
+        self.eyes = eyes ?? Screen(accessibility: sharedAccessibility)
+        self.permitted = permitted
+        profile = Self.savedProfile()
+        if let ownedDesktop = desktop {
+            ownedDesktop.showPointer = { [weak self] in self?.showPointer?($0) }
+            ownedDesktop.checkPointerValid = { [interruption] in interruption.isActiveActionValid() }
+            ownedDesktop.yieldFocus = { [weak self] in self?.yieldFocus?() }
+            ownedDesktop.overlayContains = { [weak self] in self?.overlayContains?($0) ?? false }
+            ownedDesktop.setOverlayPassThrough = { [weak self] in self?.setOverlayPassThrough?($0) }
+        }
+    }
+
+    func restoreCursor(to point: CGPoint) {
+        desktop?.restoreCursor(to: point)
+    }
+
+    /// Sends one synthetic text turn. Never screen content.
+    func testConnection() {
+        guard !busy else { return }
+        if let issue = configurationIssue { status = issue; return }
+        busy = true
+        status = "正在测试连接…"
+        schedule { assistant, id in
+            var message = "文字往返成功"
+            do {
+                let transport = try assistant.connect(assistant.profile, assistant.secret.isEmpty ? nil : assistant.draftKey)
+                assistant.connection = transport
+                defer { transport.close() }
+                try await transport.testRoundTrip()
+            } catch {
+                message = Self.explain(error)
+            }
+            guard id == assistant.epoch else { return }
+            assistant.connection = nil
+            assistant.busy = false
+            assistant.status = message
+        }
+    }
+
+    // A cancelled task must unwind its action and AX cleanup before a new task reuses them.
+    private func schedule(_ body: @escaping @MainActor (Assistant, UUID) async -> Void) {
+        let previous = task
+        let id = epoch
+        task = Task { [weak self] in
+            await previous?.value
+            guard let self, !Task.isCancelled, self.epoch == id else { return }
+            await body(self, id)
+        }
+    }
+
+    // MARK: Lifecycle
+
+    func clear() {
+        interrupt("")
+        draft = ""
+        question = ""
+        lastTextGoal = ""
+        answer = ""
+        secret = ""
+        status = ""
+        showResults?(nil)
+        lastInput = Date()
+    }
+
+    private func releaseSession() {
+        connection?.close()
+        connection = nil
+        activeOperator = nil
+        hands.releaseAll()
+        desktop?.restoreParkedCursor()
+        interruption.reset()
+        busy = false
+        startedAt = nil
+        elapsed = 0
+        showPointer?(nil)
+        setOverlayPassThrough?(false)
+    }
+
+    func interrupt(_ reason: String = "已停止", failed: Bool = false) {
+        epoch = UUID()
+        task?.cancel()
+        releaseSession()
+        micTimeout?.cancel()
+        requesting = false
+        mic.stop()
+        recording = false
+        continuous = false
+        speaker.stopSpeaking(at: .immediate)
+        let waiting = reply
+        reply = nil
+        let decision = approval
+        approval = nil
+        awaitingLocalApproval = false
+        decision?.resume(returning: false)
+        prompt = ""
+        waiting?.resume(returning: nil)
+        pending = nil
+        pendingRecipient = nil
+        consentNeeded = false
+        status = reason
+        lastInput = Date()
+        endHistory(failed ? "失败" : "已停止", reason)
+    }
+
+    func poll() {
+        if busy, let startedAt {
+            let secs = max(0, Int(Date().timeIntervalSince(startedAt)))
+            if secs != elapsed { elapsed = secs }
+        }
+        if continuous && recording && mic.ended { endVoice() }
+        if !config && !busy && Date().timeIntervalSince(lastInput) > 300 { clear() }
+    }
+
+    func retry() {
+        guard canRetry else { return }
+        start(.text(lastTextGoal))
+    }
+
+    // MARK: Tasks
+
+    /// The text bar: answers a pending question, otherwise starts a new goal.
+    func submit() {
+        guard !awaitingLocalApproval else { return }
+        if busy && prompt.isEmpty { return }
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        draft = ""
+        if !prompt.isEmpty { answerPrompt(text); return }
+        start(.text(text))
+    }
+
+    func answerPrompt(_ text: String) {
+        guard !awaitingLocalApproval else { return }
+        let waiting = reply
+        reply = nil
+        prompt = ""
+        yieldFocus?()
+        waiting?.resume(returning: text)
+    }
+
+    func resolveLocalApproval(_ allow: Bool) {
+        guard let decision = approval else { return }
+        guard allow else { interrupt("已拒绝操作，任务已停止"); return }
+        approval = nil
+        awaitingLocalApproval = false
+        prompt = ""
+        yieldFocus?()
+        decision.resume(returning: true)
+    }
+
+    private func confirmLocally(_ message: String) async -> Bool {
+        guard busy, !Task.isCancelled, approval == nil, reply == nil else { return false }
+        showPointer?(nil)
+        desktop?.restoreParkedCursor()
+        return await withCheckedContinuation { decision in
+            approval = decision
+            awaitingLocalApproval = true
+            prompt = message
+        }
+    }
+
+    func acceptConsent() {
+        guard consentNeeded, let pending else { return }
+        guard let recipient, recipient == pendingRecipient else {
+            interrupt("接收方已变更，请重新提交任务")
+            return
+        }
+        consentStore.set(recipient, forKey: Self.consentKey)
+        consentNeeded = false
+        self.pending = nil
+        start(pending)
+    }
+
+    func revokeConsent() {
+        consentStore.removeObject(forKey: Self.consentKey)
+        consentStore.removeObject(forKey: "duplix.consent")
+        if consentNeeded || busy || recording { interrupt() }
+    }
+
+    func start(_ input: Input) {
+        if let issue = configurationIssue { status = "右键打开模型设置 · " + issue; return }
+        let auto = continuous
+        interrupt("")
+        if case .text(let goal) = input {
+            question = goal
+            lastTextGoal = goal
+        } else {
+            question = "语音指令"
+            lastTextGoal = ""
+        }
+        answer = ""
+        showResults?(nil)
+        guard hasConsent else {
+            pending = input
+            pendingRecipient = recipient
+            consentNeeded = true
+            return
+        }
+        guard permitted() else {
+            let ax = AXIsProcessTrusted()
+            let screen = CGPreflightScreenCaptureAccess()
+            if !ax {
+                let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+                _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
+            }
+            if !screen { CGRequestScreenCaptureAccess() }
+            let missing = [ax ? nil : "辅助功能", screen ? nil : "屏幕录制"].compactMap { $0 }
+            let label = missing.isEmpty ? "辅助功能与屏幕录制" : missing.joined(separator: "与")
+            status = "需要\(label)权限。若系统设置中已开启，请先点「-」移除旧条目再重新添加。"
+            return
+        }
+        if case .audio = input, !profile.service.isRealtime {
+            status = "当前模型暂不支持语音输入，请直接输入文字"
+            return
+        }
+        let approvedProfile = profile
+        (eyes as? Screen)?.maxBytes = approvedProfile.service == .qwen ? 180_000 : 360_000
+        if historyEnabled() {
+            history = RunRecorder(store: historyStore, goal: question, profile: profile)
+        }
+        busy = true
+        startedAt = Date()
+        elapsed = 0
+        status = "正在连接…"
+        yieldFocus?()
+        schedule { assistant, id in
+            do {
+                guard assistant.profile == approvedProfile, assistant.hasConsent else {
+                    assistant.interrupt("接收方或授权已变更，请重新提交任务")
+                    return
+                }
+                let conversation = try assistant.connect(approvedProfile, nil)
+                assistant.connection = conversation
+                let op = Operator(conversation: conversation, hands: assistant.hands, eyes: assistant.eyes, seconds: assistant.minutes * 60,
+                                  interruption: assistant.interruption)
+                op.history = assistant.history
+                assistant.activeOperator = op
+                op.ask = { [weak assistant] question in await assistant?.ask(question) }
+                op.confirm = { [weak assistant] message in
+                    guard let assistant, assistant.epoch == id else { return false }
+                    return await assistant.confirmLocally(message)
+                }
+                op.progress = { [weak assistant] step, text in
+                    guard let assistant, assistant.epoch == id else { return }
+                    assistant.status = step == 0 ? text : "第 \(step) 步 · \(text)"
+                }
+                let outcome = try await op.run(input)
+                guard id == assistant.epoch else { return }
+                assistant.finish(outcome, resumeVoice: auto)
+            } catch {
+                guard id == assistant.epoch else { return }
+                assistant.interrupt(Self.explain(error), failed: true)
+            }
+        }
+    }
+
+    private func ask(_ question: String) async -> String? {
+        showPointer?(nil)
+        desktop?.restoreParkedCursor()
+        prompt = question
+        return await withCheckedContinuation { reply = $0 }
+    }
+
+    private func finish(_ outcome: Outcome, resumeVoice: Bool) {
+        releaseSession()
+        status = ""
+        lastInput = Date()
+        switch outcome {
+        case .answer(let text): answer = text
+        case .finished(let message, let card):
+            answer = message
+            showResults?(card)
+        }
+        endHistory("已完成", answer)
+        if speak && !answer.isEmpty { speaker.speak(AVSpeechUtterance(string: answer)) }
+        if resumeVoice { beginVoice(automatic: true) }
+    }
+
+    // MARK: Voice
+
+    /// Starts listening. While a task runs, speech steers it instead of replacing it.
+    func beginVoice(automatic: Bool = false) {
+        guard profile.service.isRealtime else {
+            status = "当前模型暂不支持语音输入，请直接输入文字"
+            return
+        }
+        let steering = busy && activeOperator != nil
+        if !steering && (recording || !automatic) { interrupt("") }
+        lastInput = Date()
+        continuous = automatic
+        requesting = true
+        let id = epoch
+        Task {
+            let granted = await AVCaptureDevice.requestAccess(for: .audio)
+            guard id == epoch, requesting else { return }
+            requesting = false
+            guard granted else { status = "麦克风不可用，仍可输入文字"; return }
+            do {
+                try mic.start(rate: Wire(profile).rate, automatic: automatic)
+                recording = true
+                if !steering { status = automatic ? "正在听 · 说完自动发送" : "正在录音" }
+                micTimeout = Task {
+                    try? await Task.sleep(for: .seconds(30))
+                    if !Task.isCancelled && recording { mic.stop(); recording = false }
+                }
+            } catch { status = "无法启动麦克风" }
+        }
+    }
+
+    func endVoice() {
+        requesting = false
+        guard recording else { return }
+        recording = false
+        micTimeout?.cancel()
+        guard let bytes = mic.stop() else { if !busy { interrupt("录音过短或不可用，请重试") }; return }
+        if steer(bytes) {
+            if continuous { beginVoice(automatic: true) }
+            return
+        }
+        start(.audio(bytes))
+    }
+
+    /// Speech during a task updates it instead of replacing it.
+    @discardableResult func steer(_ audio: Data) -> Bool {
+        guard profile.service.isRealtime, busy, let activeOperator else { return false }
+        activeOperator.say(audio)
+        status = "已收到补充，会在下一步生效"
+        return true
+    }
+}

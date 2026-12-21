@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="duplix-bg" x1="16" y1="8" x2="112" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#101625"/>
+      <stop offset="100%" stop-color="#1B253A"/>
+    </linearGradient>
+    <linearGradient id="duplix-grad" x1="36" y1="36" x2="100" y2="100" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#21E0C9"/>
+      <stop offset="52%" stop-color="#3D7AFF"/>
+      <stop offset="100%" stop-color="#7A61FF"/>
+    </linearGradient>
+    <linearGradient id="duplix-shine" x1="64" y1="8" x2="64" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="duplix-glow" x="0" y="0" width="128" height="128" filterUnits="userSpaceOnUse">
+      <feGaussianBlur stdDeviation="8"/>
+    </filter>
+    <filter id="duplix-shadow" x="14" y="18" width="90" height="90" filterUnits="userSpaceOnUse">
+      <feDropShadow dx="0" dy="5" stdDeviation="4.5" flood-color="#060A14" flood-opacity="0.52"/>
+    </filter>
+    <clipPath id="duplix-clip">
+      <rect x="8" y="8" width="112" height="112" rx="26"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#duplix-clip)">
+    <rect x="8" y="8" width="112" height="112" rx="26" fill="url(#duplix-bg)"/>
+    <circle cx="78" cy="78" r="34" fill="url(#duplix-grad)" opacity="0.45" filter="url(#duplix-glow)"/>
+    <rect x="8.75" y="8.75" width="110.5" height="110.5" rx="25.25" stroke="rgba(255,255,255,0.14)" stroke-width="1.5"/>
+    <path d="M 10 34 C 10 19 20 10 35 10 H 93 C 108 10 118 19 118 34 V 44 H 10 Z" fill="url(#duplix-shine)" opacity="0.5"/>
+    <g transform="translate(16.5, 16.5)">
+      <path d="M 33.3 31.3 L 78.7 48.7 Q 82 50 78.7 51.1 L 61.3 56.9 Q 58 58 56.9 61.3 L 51.1 78.7 Q 50 82 48.7 78.7 L 31.3 33.3 Q 30 30 33.3 31.3 Z" fill="url(#duplix-grad)" opacity="0.95"/>
+    </g>
+    <g transform="translate(-0.5, -0.5)" filter="url(#duplix-shadow)">
+      <path d="M 33.3 31.3 L 78.7 48.7 Q 82 50 78.7 51.1 L 61.3 56.9 Q 58 58 56.9 61.3 L 51.1 78.7 Q 50 82 48.7 78.7 L 31.3 33.3 Q 30 30 33.3 31.3 Z" fill="#FFFFFF" stroke="rgba(255,255,255,0.8)" stroke-width="1"/>
+    </g>
+  </g>
+</svg>
