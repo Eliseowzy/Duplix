@@ -747,8 +747,18 @@ enum AccessibilityReader {
         return CaptureResult(snapshot: snapshot, liveElements: liveMap)
     }
 
-    /// Identifies what UI element sits at a global Quartz coordinate so click/move receipts report misses clearly.
+    // Keep URLs and formatting in the receipt, separate from the real control name.
+    struct Hit: Sendable {
+        let role: String
+        let name: String?
+        let description: String
+    }
+
     static func describeElement(at point: CGPoint, ownPID: pid_t = getpid()) async -> String? {
+        hitTest(at: point, ownPID: ownPID)?.description
+    }
+
+    static func hitTest(at point: CGPoint, ownPID: pid_t = getpid()) -> Hit? {
         guard AXIsProcessTrusted() else { return nil }
         guard let targetPID = windowOwnerPID(at: point, excluding: ownPID) else { return nil }
         let running = NSRunningApplication(processIdentifier: targetPID)
@@ -757,7 +767,7 @@ enum AccessibilityReader {
         let appNode = AXNode.application(pid: targetPID)
         guard var hit = appNode.elementOrDeepest(at: point) else { return nil }
         if hit.isSecure {
-            return "secure input field"
+            return Hit(role: "secure", name: nil, description: "secure input field")
         }
 
         // Climb from static text / image inside a link, button, tab, or menu item to report the interactive control.
@@ -779,27 +789,28 @@ enum AccessibilityReader {
         let r = hit.role
         let sr = hit.subrole
         if AccessibilityPrivacy.isSecure(role: r, subrole: sr) {
-            return "secure input field"
+            return Hit(role: "secure", name: nil, description: "secure input field")
         }
 
         let short = AccessibilityText.shortRole(r, subrole: sr)
-        let name = AccessibilityText.clean(hit.title, maxLength: 72)
+        let ownName = AccessibilityText.clean(hit.title, maxLength: 72)
             ?? AccessibilityText.clean(hit.label, maxLength: 72)
             ?? AccessibilityText.clean(hit.placeholder, maxLength: 60)
-            ?? (r == "AXStaticText" ? AccessibilityText.clean(hit.safeValue, maxLength: 72) : nil)
+        let name = ownName ?? (r == "AXStaticText" ? AccessibilityText.clean(hit.safeValue, maxLength: 72) : nil)
             ?? (AXNode.interactiveRoles.contains(r) ? liftedText(from: hit) : nil)
+            ?? (AXNode.pressRoles.contains(r) ? AccessibilityText.clean(hit.help, maxLength: 72) : nil)
         let url = (r == "AXLink" || hit.urlString != nil) ? URLShortener.shorten(hit.urlString, maxLength: 64, stripScheme: true) : nil
         let hasPress = hit.actions.contains(kAXPressAction)
         let interactive = AXNode.interactiveRoles.contains(r) || hasPress || url != nil
 
         if !interactive && AXNode.containerRoles.contains(r) && name == nil {
-            return "non-interactive \(short) (empty area)"
+            return Hit(role: short, name: nil, description: "non-interactive \(short) (empty area)")
         }
 
         var parts = [interactive ? short : "non-interactive \(short)"]
         if let name { parts.append(AccessibilityText.quote(name)) }
         if let url { parts.append("(-> \(url))") }
-        return parts.joined(separator: " ")
+        return Hit(role: short, name: name, description: parts.joined(separator: " "))
     }
 
     static func windowOwnerPID(at point: CGPoint, excluding ownPID: pid_t) -> pid_t? {

@@ -3,6 +3,7 @@
 # for the terminal running it. Do not touch the mouse or keyboard for ~10 seconds.
 set -eu
 cd "$(dirname "$0")/../.."
+./scripts/build-rust.sh
 swift build
 bin="$(swift build --show-bin-path)"
 bash scripts/compile-probe.sh "$bin" \

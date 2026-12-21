@@ -1,4 +1,4 @@
-name: macOS 检查
+name: Duplix 检查
 
 "on":
   push:
@@ -10,6 +10,20 @@ permissions:
   contents: read
 
 jobs:
+  core:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - name: 获取源码
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Rust 核心测试
+        run: cargo test --locked
+
   test:
     runs-on: macos-26
     timeout-minutes: 20
@@ -22,6 +36,8 @@ jobs:
         run: |
           xcodebuild -version
           swift --version
+          rustc --version
+          cargo --version
       - name: 静态检查、单元测试与探针编译
         run: ./scripts/lint.sh
       - name: 构建应用并核对许可证

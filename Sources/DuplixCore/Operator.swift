@@ -1,3 +1,4 @@
+import CDuplix
 import Foundation
 import CoreGraphics
 
@@ -42,15 +43,11 @@ public struct Shot: Sendable, Equatable {
     public static func fingerprintsMatch(_ lhs: [UInt8], _ rhs: [UInt8],
                                          pixelTolerance: Int = 12, maxChangedFraction: Double = 0.003) -> Bool {
         guard !lhs.isEmpty, lhs.count == rhs.count else { return false }
-        let limit = Int(Double(lhs.count) * maxChangedFraction)
-        var changed = 0
-        for i in lhs.indices {
-            if abs(Int(lhs[i]) - Int(rhs[i])) > pixelTolerance {
-                changed += 1
-                if changed > limit { return false }
+        return lhs.withUnsafeBufferPointer { left in
+            rhs.withUnsafeBufferPointer { right in
+                duplix_matches(left.baseAddress, right.baseAddress, left.count, Int64(pixelTolerance), maxChangedFraction)
             }
         }
-        return true
     }
     public func visuallyUnchanged(from previous: Shot) -> Bool {
         if let currentUI = uiState, let previousUI = previous.uiState, currentUI != previousUI {
@@ -61,7 +58,7 @@ public struct Shot: Sendable, Equatable {
 }
 
 /// Resource domain touched by an action, used for conflict checking against physical input.
-public enum InputScope: Sendable, Equatable {
+public enum InputScope: UInt8, Sendable, Equatable {
     case pointer
     case mouseButton
     case keyboard
@@ -70,8 +67,8 @@ public enum InputScope: Sendable, Equatable {
 }
 
 /// The model's vocabulary. Parsing is strict about shape and range, never about intent.
-public enum ComputerAction: Equatable {
-    public enum Button: String, Equatable, Sendable { case left, right }
+public enum ComputerAction: Codable, Equatable {
+    public enum Button: String, Codable, Equatable, Sendable { case left, right }
     case click(x: Int, y: Int, button: Button, count: Int)
     case clickElement(id: Int)
     case move(x: Int, y: Int)
@@ -89,111 +86,7 @@ public enum ComputerAction: Equatable {
     public struct Invalid: Error, Equatable { public let reason: String }
 
     public init(_ call: Call) throws {
-        let a = call.arguments
-        func text(_ key: String, limit: Int = 4000) throws -> String {
-            guard let value = a[key] as? String, !value.isEmpty, value.count <= limit else {
-                throw Invalid(reason: "\(key) must be a non-empty string of at most \(limit) characters")
-            }
-            return value
-        }
-        func optionalText(_ key: String) -> String? {
-            (a[key] as? String).flatMap { $0.isEmpty ? nil : String($0.prefix(200)) }
-        }
-        func pressEnter() throws -> Bool {
-            guard let raw = a["press_enter"] else { return false }
-            guard let number = raw as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else {
-                throw Invalid(reason: "press_enter must be a boolean")
-            }
-            return number.boolValue
-        }
-        func int(_ key: String, _ range: ClosedRange<Int>, default value: Int? = nil) throws -> Int {
-            if a[key] == nil, let value { return value }
-            guard let number = Self.integer(a[key]), range.contains(number) else {
-                throw Invalid(reason: "\(key) must be an integer in \(range.lowerBound)...\(range.upperBound)")
-            }
-            return number
-        }
-        switch call.name {
-        case "click":
-            let (x, y) = try Self.coordinate(a["coordinate"])
-            let rawButton = try a["button"] == nil ? "left" : text("button")
-            guard let button = Button(rawValue: rawButton) else {
-                throw Invalid(reason: "button must be left or right")
-            }
-            self = .click(x: x, y: y, button: button, count: try int("count", 1...3, default: 1))
-        case "click_element":
-            let id = try int("id", 1...1000)
-            self = .clickElement(id: id)
-        case "move":
-            let (x, y) = try Self.coordinate(a["coordinate"])
-            self = .move(x: x, y: y)
-        case "drag":
-            let (fx, fy) = try Self.coordinate(a["from"])
-            let (tx, ty) = try Self.coordinate(a["to"])
-            self = .drag(fromX: fx, fromY: fy, toX: tx, toY: ty)
-        case "type":
-            self = .type(try text("text"), enter: try pressEnter())
-        case "type_element":
-            let id = try int("id", 1...1000)
-            self = .typeElement(id: id, text: try text("text"), enter: try pressEnter())
-        case "inspect_ui":
-            let query: String?
-            if let raw = a["query"] {
-                guard let str = raw as? String, str.count <= 120 else {
-                    throw Invalid(reason: "query must be a string of at most 120 characters")
-                }
-                let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
-                query = trimmed.isEmpty ? nil : trimmed
-            } else {
-                query = nil
-            }
-            self = .inspectUI(query: query)
-        case "press_key":
-            self = .key(try KeyCombo(try text("key", limit: 40)))
-        case "hotkey":
-            guard let keys = a["keys"] as? [String], (1...5).contains(keys.count) else {
-                throw Invalid(reason: "keys must be an array of 1 to 5 key names")
-            }
-            self = .key(try KeyCombo(tokens: keys))
-        case "scroll":
-            let point = a["coordinate"] == nil ? nil : try Self.coordinate(a["coordinate"])
-            let amount = try int("amount", 1...10, default: 3) * 120
-            switch a["direction"] as? String {
-            case "up": self = .scroll(x: point?.0, y: point?.1, dx: 0, dy: amount)
-            case "down": self = .scroll(x: point?.0, y: point?.1, dx: 0, dy: -amount)
-            case "left": self = .scroll(x: point?.0, y: point?.1, dx: amount, dy: 0)
-            case "right": self = .scroll(x: point?.0, y: point?.1, dx: -amount, dy: 0)
-            default: throw Invalid(reason: "direction must be up, down, left or right")
-            }
-        case "open_app": self = .openApp(try text("name", limit: 80))
-        case "wait": self = .wait(try int("seconds", 1...10, default: 1))
-        case "ask_user": self = .ask(try text("question", limit: 1000))
-        case "finish_task":
-            let items = (a["items"] as? [Any] ?? []).compactMap { $0 as? String }.filter { !$0.isEmpty }
-            self = .finish(message: try text("message", limit: 8000), title: optionalText("title"),
-                           items: items.prefix(12).map { String($0.prefix(300)) })
-        default: throw Invalid(reason: "unknown tool \(call.name)")
-        }
-    }
-
-    // JSON booleans bridge to NSNumber too. Never truncate a malformed model argument.
-    private static func integer(_ value: Any?) -> Int? {
-        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
-              let result = Int(exactly: number.doubleValue),
-              number.compare(NSNumber(value: result)) == .orderedSame else { return nil }
-        return result
-    }
-
-    /// Accepts [x, y] as numbers or as a "[x, y]" string, which some Qwen models emit.
-    static func coordinate(_ raw: Any?) throws -> (Int, Int) {
-        var value = raw
-        if let text = raw as? String { value = try? JSONSerialization.jsonObject(with: Data(text.utf8)) }
-        guard let pair = value as? [Any], pair.count == 2,
-              let x = integer(pair[0]), let y = integer(pair[1]),
-              (0...1000).contains(x), (0...1000).contains(y) else {
-            throw Invalid(reason: "coordinate must be [x, y] with both values in 0...1000")
-        }
-        return (x, y)
+        self = try Rust.parse(["op": "parse", "name": call.name, "arguments": call.arguments])
     }
 
     public var scope: InputScope {
@@ -214,7 +107,7 @@ public enum ComputerAction: Equatable {
     }
 }
 
-public struct KeyCombo: Equatable, Sendable {
+public struct KeyCombo: Codable, Equatable, Sendable {
     public enum Key: Equatable, Sendable {
         case code(UInt16)
         case character(Character)
@@ -223,80 +116,52 @@ public struct KeyCombo: Equatable, Sendable {
     public let key: Key
 
     static let named: [String: UInt16] = [
-        "return": 36, "enter": 36, "tab": 48, "space": 49, "delete": 51, "backspace": 51, "escape": 53, "esc": 53,
+        "return": 36, "tab": 48, "space": 49, "delete": 51, "escape": 53,
         "forwarddelete": 117, "home": 115, "end": 119, "pageup": 116, "pagedown": 121,
         "left": 123, "right": 124, "down": 125, "up": 126,
         "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97, "f7": 98, "f8": 100,
         "f9": 101, "f10": 109, "f11": 103, "f12": 111,
     ]
-    static let aliases: [String: String] = [
-        "回车": "return", "↩": "return", "⏎": "return", "退格": "delete", "空格": "space", "⎋": "escape",
-        "arrowleft": "left", "arrowright": "right", "arrowup": "up", "arrowdown": "down",
-        "page_up": "pageup", "page_down": "pagedown", "pgup": "pageup", "pgdn": "pagedown",
-        "del": "forwarddelete", "bs": "delete", "spacebar": "space",
-        "plus": "+", "minus": "-", "equal": "=", "equals": "=", "slash": "/", "backslash": "\\",
-        "comma": ",", "period": ".", "dot": ".", "backtick": "`", "grave": "`",
-    ]
-    static let modifiers: [String: CGEventFlags] = [
-        "cmd": .maskCommand, "command": .maskCommand, "⌘": .maskCommand, "meta": .maskCommand, "super": .maskCommand,
-        "shift": .maskShift, "⇧": .maskShift,
-        "opt": .maskAlternate, "option": .maskAlternate, "alt": .maskAlternate, "⌥": .maskAlternate,
-        "ctrl": .maskControl, "control": .maskControl, "⌃": .maskControl,
-    ]
-
     public init(flags: CGEventFlags, key: Key) {
         self.flags = flags
         self.key = key
     }
 
     public init(_ spec: String) throws {
-        if spec == " " {
-            try self.init(tokens: [" "])
-            return
-        }
-        let tokens: [String]
-        if spec == "+" {
-            tokens = ["+"]
-        } else if spec.hasSuffix("++") {
-            let prefix = spec.dropLast(2).lowercased().split(whereSeparator: { $0 == "+" || $0 == " " }).map(String.init)
-            tokens = prefix + ["+"]
-        } else {
-            tokens = spec.lowercased().split(whereSeparator: { $0 == "+" || $0 == " " }).map(String.init)
-        }
-        try self.init(tokens: tokens)
+        try self.init(tokens: [spec])
     }
 
-    public init(tokens rawTokens: [String]) throws {
-        var expanded = [String]()
-        for raw in rawTokens {
-            if raw == " " {
-                expanded.append("space")
-            } else if raw == "+" {
-                expanded.append("+")
-            } else if raw.contains("+") || raw.contains(" ") {
-                let parts = raw.lowercased().split(whereSeparator: { $0 == "+" || $0 == " " }).map(String.init)
-                expanded += parts
-                if raw.hasSuffix("++") { expanded.append("+") }
-            } else {
-                let lowered = raw.trimmingCharacters(in: .whitespaces).lowercased()
-                if !lowered.isEmpty { expanded.append(lowered) }
-            }
-        }
-        guard !expanded.isEmpty else { throw ComputerAction.Invalid(reason: "empty key") }
+    public init(tokens: [String]) throws {
+        self = try Rust.parse(["op": "combo", "tokens": tokens])
+    }
+
+    // Logical Rust keys are mapped to Quartz only on this side of the bridge.
+    private struct Logical: Codable {
+        let key: String
+        let command, shift, control, alt: Bool
+    }
+
+    public init(from decoder: Decoder) throws {
+        let logical = try Logical(from: decoder)
         var flags = CGEventFlags()
-        var key: Key?
-        for token in expanded {
-            if let flag = Self.modifiers[token] { flags.insert(flag); continue }
-            guard key == nil else { throw ComputerAction.Invalid(reason: "only one non-modifier key is allowed: \(rawTokens.joined(separator: "+"))") }
-            let name = Self.aliases[token] ?? token
-            if let code = Self.named[name] { key = .code(code) }
-            else if name == "+", !flags.isEmpty { key = .character("=") }
-            else if name.count == 1, let c = name.first { key = .character(c) }
-            else { throw ComputerAction.Invalid(reason: "unknown key \(token)") }
-        }
-        guard let key else { throw ComputerAction.Invalid(reason: "a non-modifier key is required: \(rawTokens.joined(separator: "+"))") }
+        if logical.command { flags.insert(.maskCommand) }
+        if logical.shift { flags.insert(.maskShift) }
+        if logical.control { flags.insert(.maskControl) }
+        if logical.alt { flags.insert(.maskAlternate) }
         self.flags = flags
-        self.key = key
+        if let code = Self.named[logical.key] { key = .code(code) }
+        else if logical.key.count == 1, let c = logical.key.first { key = .character(c) }
+        else { throw ComputerAction.Invalid(reason: "unsupported logical key") }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        let name: String
+        switch key {
+        case .character(let c): name = String(c)
+        case .code(let code): name = Self.named.first { $0.value == code }?.key ?? "code-\(code)"
+        }
+        try Logical(key: name, command: flags.contains(.maskCommand), shift: flags.contains(.maskShift),
+                    control: flags.contains(.maskControl), alt: flags.contains(.maskAlternate)).encode(to: encoder)
     }
 
     /// Shortcuts that quit apps, force quit or log out. They take control away from the user.
@@ -324,4 +189,33 @@ public enum Floor {
         "com.apple.Terminal", "com.googlecode.iterm2", "com.apple.systempreferences",
         "com.apple.keychainaccess", "com.apple.Passwords",
     ]
+}
+
+extension ComputerAction {
+    public static var tools: [Object] { Rust.json(["op": "tools"]) ?? [] }
+
+    public enum ApplicationKind: String, Encodable { case browser, chat, mail, files, other }
+
+    public func reviewReason(foldedLabel: String?, role: String = "", app: ApplicationKind = .other,
+                             defaultButton: String? = nil) -> String? {
+        struct Target: Encodable {
+            let app: ApplicationKind
+            let role: String
+            let label: String?
+            let default_button: String?
+        }
+        struct Review: Encodable {
+            let op = "review"
+            let action: ComputerAction
+            let target: Target
+        }
+        struct Response: Decodable {
+            let required: Bool
+            let reason: String?
+        }
+        let target = Target(app: app, role: role, label: foldedLabel, default_button: defaultButton)
+        let request = Review(action: self, target: target)
+        guard let response: Response = Rust.call(request) else { return "无法识别操作风险" }
+        return response.required ? (response.reason ?? "无法识别操作风险") : nil
+    }
 }

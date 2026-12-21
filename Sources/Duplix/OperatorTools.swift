@@ -22,6 +22,7 @@ extension Operator {
     Always end with finish_task, also for plain conversation. Text you send without a tool call is shown to the user \
     as narration while the task continues.
     The user may speak to you while you work. Treat what they say as an update to the task.
+    Do not ask for permission for ordinary browsing, opening tabs, changing windows, searching, drafting or editing text.
     Before sending messages or email, posting, placing orders or paying, deleting data, signing in, accepting terms, \
     or downloading or installing software, call ask_user and wait for approval. End the batch with ask_user. \
     Respect refusals and do not retry a denied action. Never solve CAPTCHAs or enter passwords; \
@@ -30,36 +31,7 @@ extension Operator {
     Reply in the user's language.
     """
 
-    static let tools: [Object] = {
-        let point: Object = ["type": "array", "items": ["type": "integer"], "description": "[x, y] on the 0-1000 frame scale"]
-        func fn(_ name: String, _ description: String, _ properties: Object, _ required: [String]) -> Object {
-            ["name": name, "description": description,
-             "parameters": ["type": "object", "properties": properties, "required": required] as Object]
-        }
-        return [
-            fn("click_element", "Click a numbered element from the latest UI elements list or inspect_ui output.",
-               ["id": ["type": "integer", "description": "Element number (#id) from the latest UI elements list"]], ["id"]),
-            fn("type_element", "Focus a numbered input element and type text into it.",
-               ["id": ["type": "integer", "description": "Element number (#id) from the latest UI elements list"],
-                "text": ["type": "string"], "press_enter": ["type": "boolean"]], ["id", "text"]),
-            fn("inspect_ui", "Inspect the frontmost window or web page Accessibility tree for more elements, link URLs, and visible text. Optional query filters matching elements.",
-               ["query": ["type": "string", "description": "Optional keyword filter to narrow elements"]], []),
-            fn("click", "Click at a point.", ["coordinate": point, "button": ["type": "string", "enum": ["left", "right"]],
-                                              "count": ["type": "integer", "description": "1 to 3 clicks"]], ["coordinate"]),
-            fn("move", "Move the pointer, for example to reveal a hover menu.", ["coordinate": point], ["coordinate"]),
-            fn("drag", "Drag with the left button held.", ["from": point, "to": point], ["from", "to"]),
-            fn("type", "Type text into the focused element.", ["text": ["type": "string"], "press_enter": ["type": "boolean"]], ["text"]),
-            fn("press_key", "Press one key, such as return, tab, escape, up, down, pagedown.", ["key": ["type": "string"]], ["key"]),
-            fn("hotkey", "Press a key combination, such as [\"cmd\", \"l\"].", ["keys": ["type": "array", "items": ["type": "string"]]], ["keys"]),
-            fn("scroll", "Scroll at a point inside the scrollable area. amount is 1 to 10 notches.",
-               ["direction": ["type": "string", "enum": ["up", "down", "left", "right"]], "coordinate": point, "amount": ["type": "integer"]], ["direction", "coordinate"]),
-            fn("open_app", "Open or switch to an application by name. Use \"browser\" for the default browser.", ["name": ["type": "string"]], ["name"]),
-            fn("wait", "Wait for the screen to update.", ["seconds": ["type": "integer"]], []),
-            fn("ask_user", "Ask the user a question or for approval, and wait for the answer.", ["question": ["type": "string"]], ["question"]),
-            fn("finish_task", "End the task. message is a one or two sentence summary; for lists or concise factual answers (such as weather or conversions), also populate title and items without numbering.",
-               ["message": ["type": "string"], "title": ["type": "string"], "items": ["type": "array", "items": ["type": "string"]]], ["message"]),
-        ]
-    }()
+    static let tools: [Object] = ComputerAction.tools
 
     static func describe(_ action: ComputerAction) -> String {
         switch action {

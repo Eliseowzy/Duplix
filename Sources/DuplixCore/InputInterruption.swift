@@ -1,8 +1,9 @@
+import CDuplix
 import Foundation
 import CoreGraphics
 
 /// Physical user input class used by the shared-control conflict matrix.
-public enum UserActivity: Sendable, Equatable, Hashable {
+public enum UserActivity: UInt8, Sendable, Equatable, Hashable {
     case pointer
     case keyboard
     case click
@@ -76,29 +77,11 @@ public final class InputInterruption: @unchecked Sendable {
 
     /// 3 x 5 conflict matrix between physical user activity and Duplix's active action scope.
     public static func conflicts(activity: UserActivity, scope: InputScope) -> Bool {
-        switch scope {
-        case .drawing:
-            return false
-        case .passive:
-            return activity == .click
-        case .pointer, .keyboard:
-            return activity != .pointer
-        case .mouseButton:
-            return true
-        }
+        duplix_conflict(activity.rawValue, scope.rawValue) != 0
     }
 
-    /// Whether a live activity immediately interrupts an in-flight scope.
-    /// Pointer movement only yields/defers; it never kills the whole task.
     public static func interruptsImmediately(activity: UserActivity, scope: InputScope) -> Bool {
-        switch activity {
-        case .pointer:
-            return false
-        case .keyboard:
-            return scope == .pointer || scope == .mouseButton || scope == .keyboard
-        case .click:
-            return scope != .drawing
-        }
+        duplix_conflict(activity.rawValue, scope.rawValue) == 2
     }
 
     public var currentRevision: UInt64 { lock.withLock { revision } }

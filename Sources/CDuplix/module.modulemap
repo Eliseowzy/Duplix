@@ -1,0 +1,5 @@
+module CDuplix {
+    header "duplix.h"
+    link "duplix_core"
+    export *
+}

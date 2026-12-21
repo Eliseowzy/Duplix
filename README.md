@@ -5,7 +5,7 @@
 <h1 align="center">Duplix</h1>
 
 <p align="center"><strong>说出你的目标，让 AI 操作你的电脑。</strong></p>
-<p align="center">当前支持 macOS 14+ · Swift 6 · <a href="LICENSE">Apache 2.0</a></p>
+<p align="center">当前支持 macOS 14+ · Rust 核心 + Swift 6 · <a href="LICENSE">Apache 2.0</a></p>
 
 Duplix 是一款开源桌面助手，目前支持 macOS。按下 <kbd>⌃</kbd> + <kbd>⌥</kbd> + <kbd>D</kbd> 呼出悬浮输入条，输入你想完成的任务。Duplix 能阅读当前窗口、点击控件、输入文字，也能跨应用整理信息。使用实时模型时，你还可以用语音发起任务或中途补充要求。双按 <kbd>Esc</kbd> 即可停止任务。
 
@@ -14,6 +14,8 @@ Duplix 是一款开源桌面助手，目前支持 macOS。按下 <kbd>⌃</kbd> 
 ![在悬浮条中输入“提取这条通知里的时间和地点”，结果卡片显示周六 15:00、二楼阅览室](docs/assets/duplix-demo.gif)
 
 *界面演示使用 Duplix 的悬浮条和结果卡片组件，通知与回答均为虚构示例。*
+
+[Rust 核心](crates/duplix-core/src/lib.rs)负责模型协议、工具动作、任务策略和控件排序，可单独运行 `cargo test --locked`。桌面客户端仍使用 macOS 原生界面、权限和输入接口。详见[架构](docs/architecture.md)。
 
 ## 可以试试这些指令
 
@@ -30,7 +32,7 @@ Duplix 是一款开源桌面助手，目前支持 macOS。按下 <kbd>⌃</kbd> 
 
 ### 1. 从源码构建
 
-准备好 macOS 14 或更高版本、包含 Swift 6 工具链的 Xcode，以及下方任一服务的 API Key。构建本身不需要密钥。下载并解压源码或克隆仓库，在含有 `Package.swift` 的项目目录运行：
+准备好 macOS 14 或更高版本、包含 Swift 6 工具链的 Xcode 和稳定版 Rust（含 Cargo）。首次构建会按 `Cargo.lock` 获取依赖。构建和本地测试无需密钥，连接模型时再配置 API Key。下载并解压源码或克隆仓库，在含有 `Package.swift` 的项目目录运行：
 
 ```sh
 ./build.sh .build/app
@@ -76,7 +78,7 @@ open .build/app/Duplix.app
 | 停止任务 | 双按 `Esc` 或点停止按钮。执行时在悬浮窗外点击、滚动也可接管，单纯移动鼠标不会停止任务 |
 | 调整时长 | 空闲时右键输入条，选择「单次任务时长」。默认 10 分钟，可改为 5 或 20 分钟 |
 
-Duplix 会在识别出发送、支付、删除等敏感操作时暂停，也会对部分回车、快捷键、拖动和目标不明的点击要求确认。识别可能有遗漏，请全程监督。
+新建标签页、切换窗口、搜索和编辑草稿通常直接执行。Duplix 会结合当前应用和控件判断操作风险，识别到发送、支付、删除或授权等操作时暂停确认。识别可能有遗漏，请全程监督。
 
 运行历史默认关闭。开启后，截图和操作记录会保存在本机。关闭历史不会阻止任务数据发送给模型。请先了解[哪些数据会发送、怎样删除历史和撤销授权](docs/privacy.md)。
 

@@ -369,7 +369,7 @@ public struct RawUIElement: Equatable, Sendable {
 }
 
 /// Numbered, display-projected UI element ready for prompt rendering and direct action resolution.
-public struct UIElementInfo: Equatable, Sendable {
+public struct UIElementInfo: Encodable, Equatable, Sendable {
     public var id: Int
     public let role: String
     public let shortRole: String
@@ -386,6 +386,11 @@ public struct UIElementInfo: Equatable, Sendable {
     public let centerX: Int
     public let centerY: Int
     public let snapshot: ElementSnapshot
+
+    // Only sanitized fields needed for ranking may cross the bridge.
+    private enum CodingKeys: String, CodingKey {
+        case role, shortRole, name, value, url, actionable, enabled, layer, inWebArea, centerX, centerY
+    }
 
     public var isTextInput: Bool {
         ["AXTextField", "AXSearchField", "AXTextArea", "AXComboBox"].contains(role)
@@ -437,21 +442,9 @@ public enum AccessibilityTableBuilder {
         includeText: Bool = false,
         query: String? = nil
     ) -> (elements: [UIElementInfo], sourceIndices: [Int], truncated: Bool) {
-        let queryTokens = (AccessibilityText.clean(query, maxLength: 120) ?? "")
-            .lowercased()
-            .split(whereSeparator: \.isWhitespace)
-            .map(String.init)
-
-        struct Candidate {
-            let sourceIndex: Int
-            let info: UIElementInfo
-            let priorityTier: Int
-            let matchesAllQuery: Bool
-            let matchesAnyQuery: Bool
-        }
-
-        var candidates: [Candidate] = []
-        candidates.reserveCapacity(min(rawElements.count, limit * 3))
+        let filter = AccessibilityText.clean(query, maxLength: 120) ?? ""
+        var candidates = [UIElementInfo]()
+        var sources = [Int]()
 
         for (idx, raw) in rawElements.enumerated() {
             if AccessibilityPrivacy.isSecure(role: raw.role, subrole: raw.subrole) { continue }
@@ -460,7 +453,7 @@ public enum AccessibilityTableBuilder {
 
             let shortRole = AccessibilityText.shortRole(raw.role, subrole: raw.subrole)
             let isTextNode = shortRole == "text" || shortRole == "heading"
-            if isTextNode && !includeText && !raw.actionable && queryTokens.isEmpty { continue }
+            if isTextNode && !includeText && !raw.actionable && filter.isEmpty { continue }
 
             let cleanTitle = AccessibilityText.clean(raw.title, maxLength: 100)
             let cleanLabel = AccessibilityText.clean(raw.label, maxLength: 100)
@@ -472,31 +465,6 @@ public enum AccessibilityTableBuilder {
             let displayName = cleanTitle ?? cleanLabel ?? cleanPlaceholder ?? cleanHelp ?? (isTextNode ? cleanValue : nil) ?? ""
             if displayName.isEmpty && (cleanValue ?? "").isEmpty && (cleanURL ?? "").isEmpty {
                 continue
-            }
-
-            let matchesAll: Bool
-            let matchesAny: Bool
-            if queryTokens.isEmpty {
-                matchesAll = true
-                matchesAny = true
-            } else {
-                let haystack = [displayName, cleanValue ?? "", cleanURL ?? "", shortRole, raw.role]
-                    .joined(separator: " ")
-                    .lowercased()
-                matchesAll = queryTokens.allSatisfy { haystack.contains($0) }
-                matchesAny = queryTokens.contains { haystack.contains($0) }
-                if !matchesAny { continue }
-            }
-
-            let tier: Int
-            if raw.layer != nil {
-                tier = (raw.actionable && raw.enabled) ? 0 : 1
-            } else if raw.actionable && raw.enabled {
-                tier = raw.inWebArea ? 2 : 3
-            } else if raw.actionable {
-                tier = 4
-            } else {
-                tier = raw.inWebArea ? 5 : 6
             }
 
             let snapshot = ElementSnapshot(
@@ -524,89 +492,30 @@ public enum AccessibilityTableBuilder {
                 centerY: center.y,
                 snapshot: snapshot
             )
-            candidates.append(Candidate(
-                sourceIndex: idx,
-                info: info,
-                priorityTier: tier,
-                matchesAllQuery: matchesAll,
-                matchesAnyQuery: matchesAny
-            ))
+            candidates.append(info)
+            sources.append(idx)
         }
 
-        // If a multi-word query had exact all-token matches, prefer those over partial matches.
-        let filtered: [Candidate]
-        if !queryTokens.isEmpty && candidates.contains(where: \.matchesAllQuery) {
-            filtered = candidates.filter(\.matchesAllQuery)
-        } else {
-            filtered = candidates
+        struct Rank: Encodable {
+            let op = "rank"
+            let controls: [UIElementInfo]
+            let query: String
+            let limit: Int
         }
-
-        // Sort by priority tier (transient popups > web content > app chrome > disabled > text), then reading order.
-        let sorted = filtered.sorted { lhs, rhs in
-            if lhs.priorityTier != rhs.priorityTier { return lhs.priorityTier < rhs.priorityTier }
-            let ly = lhs.info.centerY / 12
-            let ry = rhs.info.centerY / 12
-            if ly != ry { return ly < ry }
-            if lhs.info.centerX != rhs.info.centerX { return lhs.info.centerX < rhs.info.centerX }
-            return lhs.sourceIndex < rhs.sourceIndex
+        struct Ranking: Decodable {
+            let indices: [Int]
+            let truncated: Bool
         }
-
-        // Deduplicate identical labels at nearly the same position; when a generic `group`/`text`
-        // wraps a semantic control (`link`/`button`/etc.) at the same center, prefer the semantic control.
-        func specificity(_ shortRole: String, url: String?) -> Int {
-            let base: Int
-            switch shortRole {
-            case "group", "text": base = 0
-            case "row", "cell", "image": base = 1
-            default: base = 2
-            }
-            return base + (url != nil ? 1 : 0)
+        let request = Rank(controls: candidates, query: filter, limit: max(0, limit))
+        guard let ranked: Ranking = Rust.call(request), ranked.indices.allSatisfy(candidates.indices.contains) else {
+            return ([], [], true)
         }
-
-        var deduped: [Candidate] = []
-        deduped.reserveCapacity(min(sorted.count, limit))
-        for item in sorted {
-            let keyName = item.info.name.lowercased()
-            if let existingIdx = deduped.firstIndex(where: { existing in
-                let sameCenter = abs(existing.info.centerX - item.info.centerX) <= 8 &&
-                    abs(existing.info.centerY - item.info.centerY) <= 8
-                guard sameCenter else { return false }
-                let existingName = existing.info.name.lowercased()
-                let sameOrContainedName = !keyName.isEmpty && !existingName.isEmpty &&
-                    (existingName == keyName || existingName.contains(keyName) || keyName.contains(existingName))
-                let eitherGeneric = existing.info.shortRole == "group" || item.info.shortRole == "group" ||
-                    existing.info.shortRole == "text" || item.info.shortRole == "text"
-                if sameOrContainedName && (existing.info.shortRole == item.info.shortRole || eitherGeneric) {
-                    return true
-                }
-                return existing.info.shortRole == item.info.shortRole &&
-                    existingName == keyName &&
-                    existing.info.value == item.info.value
-            }) {
-                let existing = deduped[existingIdx]
-                if specificity(item.info.shortRole, url: item.info.url) >
-                    specificity(existing.info.shortRole, url: existing.info.url) {
-                    deduped[existingIdx] = item
-                }
-            } else {
-                deduped.append(item)
-            }
+        let elements = ranked.indices.enumerated().map { offset, index in
+            var info = candidates[index]
+            info.id = offset + 1
+            return info
         }
-
-        let capped = max(0, limit)
-        let truncated = deduped.count > capped
-        let slice = deduped.prefix(capped)
-        var outElements: [UIElementInfo] = []
-        var outIndices: [Int] = []
-        outElements.reserveCapacity(slice.count)
-        outIndices.reserveCapacity(slice.count)
-        for (offset, item) in slice.enumerated() {
-            var numbered = item.info
-            numbered.id = offset + 1
-            outElements.append(numbered)
-            outIndices.append(item.sourceIndex)
-        }
-        return (outElements, outIndices, truncated)
+        return (elements, ranked.indices.map { sources[$0] }, ranked.truncated)
     }
 }
 

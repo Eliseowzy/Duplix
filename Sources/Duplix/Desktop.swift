@@ -189,42 +189,63 @@ extension TextInputTarget {
     }
 
     func review(_ action: ComputerAction, on shot: Shot) async throws -> ActionReview? {
-        let front = NSWorkspace.shared.frontmostApplication
-        var pid = front?.processIdentifier
+        var pid = NSWorkspace.shared.frontmostApplication?.processIdentifier
         var snapshot: ElementSnapshot?
-        var hit: String?
+        var hit: AccessibilityReader.Hit?
+        var elementID: Int?
+        var role = ""
         var label: String?
         switch action {
         case .click(let x, let y, _, _), .drag(_, _, let x, let y):
             let point = shot.point(x, y)
             pid = AccessibilityReader.windowOwnerPID(at: point, excluding: getpid())
-            hit = await AccessibilityReader.describeElement(at: point)
-            // A role alone (e.g. an unlabeled button) is an unknown target.
-            label = hit?.contains("\"") == true ? hit : nil
+            hit = AccessibilityReader.hitTest(at: point)
+            label = hit?.name
+            role = hit?.role ?? ""
         case .clickElement(let id), .typeElement(let id, _, _):
-            guard case .ready(_, let fresh) = try resolveLiveElement(id: id) else {
+            guard case .ready(let entry, let fresh) = try resolveLiveElement(id: id) else {
                 throw DeferredAction(reason: "Target #\(id) changed. Inspect the current interface.")
             }
             pid = fresh.pid
             snapshot = fresh
+            elementID = id
             label = fresh.name
+            role = AccessibilityText.shortRole(fresh.role, subrole: entry.node.subrole)
             if shot.frame.contains(fresh.center) {
-                hit = await AccessibilityReader.describeElement(at: fresh.center)
-                if let hit, !fresh.name.isEmpty { label = fresh.name + " · " + hit }
+                hit = AccessibilityReader.hitTest(at: fresh.center)
             }
         case .type, .key:
             try guardSecureInput()
             if let pid, let focused = AXNode.application(pid: pid).focused, !focused.isSecure {
                 snapshot = focused.liveSnapshot()
-                label = snapshot?.name
+                label = snapshot?.name ?? AccessibilityText.clean(focused.label)
+                role = AccessibilityText.shortRole(focused.role, subrole: focused.subrole)
             }
         default: return nil
         }
-        guard let reason = ActionReview.reason(for: action, label: label) else { return nil }
-        let app = pid.flatMap { NSRunningApplication(processIdentifier: $0)?.localizedName } ?? "未知应用"
-        let target = AccessibilityText.clean(label, maxLength: 120) ?? "请核对屏幕上的目标"
+        let application = pid.flatMap { NSRunningApplication(processIdentifier: $0) }
+        let bundle = application?.bundleIdentifier
+        var defaultButton: String?
+        if action.sendsReturn, let pid, !AccessibilityPrivacy.isBlocked(bundleID: bundle),
+           let button = AXNode.application(pid: pid).node(kAXFocusedWindowAttribute)?.node(kAXDefaultButtonAttribute),
+           !button.isSecure {
+            defaultButton = AccessibilityText.clean(button.title) ?? AccessibilityText.clean(button.label)
+        }
+
+        var reason = ActionReview.reason(for: action, label: label, role: role, bundleID: bundle, defaultButton: defaultButton)
+        // Both numbered actions may start with a physical click. An overlapping
+        // button must be checked independently of the listed element.
+        if reason == nil, let elementID, let hit {
+            reason = ActionReview.reason(for: .clickElement(id: elementID),
+                                         label: hit.name, role: hit.role, bundleID: bundle)
+            if reason != nil { label = hit.name }
+        }
+        guard let reason else { return nil }
+        let app = application?.localizedName ?? "未知应用"
+        let names = [label, defaultButton].compactMap { AccessibilityText.clean($0, maxLength: 80) }
+        let target = names.isEmpty ? "请核对屏幕上的目标" : names.joined(separator: " · ")
         let message = "\(reason)\n\(app) · \(target)\n\(ActionReview.describe(action))"
-        return ActionReview(message: message, pid: pid, snapshot: snapshot, hit: hit)
+        return ActionReview(message: message, pid: pid, snapshot: snapshot, hit: hit?.description)
     }
 
     // The pointer animation and pass-through delay can outlive a control. Re-read the
@@ -287,11 +308,11 @@ extension TextInputTarget {
         case .type(let text, let enter):
             yieldFocus?()
             try await verifyTarget(action, on: shot, approval: approval)
-            try await type(text)
+            try await type(text, recheckReturn: approval == nil ? shot : nil)
             if enter {
                 try await Task.sleep(for: .milliseconds(40))
                 try guardSecureInput()
-                try await press(KeyCombo(flags: [], key: .code(36)))
+                try await pressReturn(recheck: approval == nil ? shot : nil)
             }
             return ActionReceipt(enter ? "Typed the text and pressed Return." : "Typed the text.")
         case .typeElement(let id, let text, let enter):
@@ -426,14 +447,22 @@ extension TextInputTarget {
         postMouse(CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: b, mouseButton: .left), to: b)
     }
 
-    private func type(_ text: String, target: TextInputTarget? = nil) async throws {
+    // A search can open a dialog or move focus while text is being typed.
+    // Do not let a previously unreviewed Return activate a newly risky target.
+    private func pressReturn(recheck shot: Shot?) async throws {
+        let key = KeyCombo(flags: [], key: .code(36))
+        if let shot { try await verifyTarget(.key(key), on: shot, approval: nil) }
+        try await press(key)
+    }
+
+    private func type(_ text: String, target: TextInputTarget? = nil, recheckReturn: Shot? = nil) async throws {
         func validate() throws {
             try Task.checkCancellation()
             try target?.requireFocus()
             try guardSecureInput()
         }
         for (index, line) in text.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
-            if index > 0 { try validate(); try await press(KeyCombo(flags: [], key: .code(36))) }
+            if index > 0 { try validate(); try await pressReturn(recheck: recheckReturn) }
             var chunk = [UniChar]()
             for character in line {
                 let units = Array(String(character).utf16)
@@ -613,12 +642,12 @@ extension TextInputTarget {
             try await verifyTarget(action, on: shot, approval: approval)
         }
         try await entry.node.acquireFocus()
-        try await type(text, target: entry.node)
+        try await type(text, target: entry.node, recheckReturn: approval == nil ? shot : nil)
         if enter {
             try await Task.sleep(for: .milliseconds(40))
             try entry.node.requireFocus()
             try guardSecureInput()
-            try await press(KeyCombo(flags: [], key: .code(36)))
+            try await pressReturn(recheck: approval == nil ? shot : nil)
         }
         return ActionReceipt("Typed into #\(id) \(label)\(enter ? " and pressed Return" : "")\(coordTag).", point: norm.map { [$0.x, $0.y] })
     }

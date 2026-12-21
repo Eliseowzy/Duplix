@@ -1,0 +1,281 @@
+[
+  {
+    "description": "Click a numbered element from the latest UI elements list or inspect_ui output.",
+    "name": "click_element",
+    "parameters": {
+      "properties": {
+        "id": {
+          "description": "Element number (#id) from the latest UI elements list",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "description": "Focus a numbered input element and type text into it.",
+    "name": "type_element",
+    "parameters": {
+      "properties": {
+        "id": {
+          "description": "Element number (#id) from the latest UI elements list",
+          "type": "integer"
+        },
+        "press_enter": {
+          "type": "boolean"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "text"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "description": "Inspect the frontmost window or web page Accessibility tree for more elements, link URLs, and visible text. Optional query filters matching elements.",
+    "name": "inspect_ui",
+    "parameters": {
+      "properties": {
+        "query": {
+          "description": "Optional keyword filter to narrow elements",
+          "type": "string"
+        }
+      },
+      "required": [],
+      "type": "object"
+    }
+  },
+  {
+    "description": "Click at a point.",
+    "name": "click",
+    "parameters": {
+      "properties": {
+        "button": {
+          "enum": [
+            "left",
+            "right"
+          ],
+          "type": "string"
+        },
+        "coordinate": {
+          "description": "[x, y] on the 0-1000 frame scale",
+          "items": {
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "count": {
+          "description": "1 to 3 clicks",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "coordinate"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "description": "Move the pointer, for example to reveal a hover menu.",
+    "name": "move",
+    "parameters": {
+      "properties": {
+        "coordinate": {
+          "description": "[x, y] on the 0-1000 frame scale",
+          "items": {
+            "type": "integer"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "coordinate"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "description": "Drag with the left button held.",
+    "name": "drag",
+    "parameters": {
+      "properties": {
+        "from": {
+          "description": "[x, y] on the 0-1000 frame scale",
+          "items": {
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "to": {
+          "description": "[x, y] on the 0-1000 frame scale",
+          "items": {
+            "type": "integer"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "from",
+        "to"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "description": "Type text into the focused element.",
+    "name": "type",
+    "parameters": {
+      "properties": {
+        "press_enter": {
+          "type": "boolean"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "description": "Press one key, such as return, tab, escape, up, down, pagedown.",
+    "name": "press_key",
+    "parameters": {
+      "properties": {
+        "key": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "key"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "description": "Press a key combination, such as [\"cmd\", \"l\"].",
+    "name": "hotkey",
+    "parameters": {
+      "properties": {
+        "keys": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "keys"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "description": "Scroll at a point inside the scrollable area. amount is 1 to 10 notches.",
+    "name": "scroll",
+    "parameters": {
+      "properties": {
+        "amount": {
+          "type": "integer"
+        },
+        "coordinate": {
+          "description": "[x, y] on the 0-1000 frame scale",
+          "items": {
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "direction": {
+          "enum": [
+            "up",
+            "down",
+            "left",
+            "right"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "direction",
+        "coordinate"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "description": "Open or switch to an application by name. Use \"browser\" for the default browser.",
+    "name": "open_app",
+    "parameters": {
+      "properties": {
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "description": "Wait for the screen to update.",
+    "name": "wait",
+    "parameters": {
+      "properties": {
+        "seconds": {
+          "type": "integer"
+        }
+      },
+      "required": [],
+      "type": "object"
+    }
+  },
+  {
+    "description": "Ask the user a question or for approval, and wait for the answer.",
+    "name": "ask_user",
+    "parameters": {
+      "properties": {
+        "question": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "question"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "description": "End the task. message is a one or two sentence summary; for lists or concise factual answers (such as weather or conversions), also populate title and items without numbering.",
+    "name": "finish_task",
+    "parameters": {
+      "properties": {
+        "items": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "message": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "message"
+      ],
+      "type": "object"
+    }
+  }
+]

@@ -5,6 +5,7 @@
 # Supports DUPLIX_SERVICE=gemini|qwen|openai|deepseek, DUPLIX_MODEL, DUPLIX_EFFORT, DUPLIX_TRACE_DIR and service API keys.
 set -eu
 cd "$(dirname "$0")/../.."
+./scripts/build-rust.sh
 swift build
 bin="$(swift build --show-bin-path)"
 bash scripts/compile-probe.sh "$bin" \

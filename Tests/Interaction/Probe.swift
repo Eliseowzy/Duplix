@@ -5,7 +5,7 @@ import DuplixCore
 
 @main @MainActor final class Probe: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 300), styleMask: [.titled], backing: .buffered, defer: false)
-    let field = NSTextField(frame: NSRect(x: 30, y: 230, width: 360, height: 28))
+    let field = NSTextField(frame: NSRect(x: 30, y: 230, width: 235, height: 28))
     let scroll = NSScrollView(frame: NSRect(x: 30, y: 20, width: 360, height: 190))
     var tagged = 0
     var untagged = 0
@@ -21,7 +21,7 @@ import DuplixCore
     func applicationDidFinishLaunching(_ notification: Notification) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 25) { exit(13) }
         if CommandLine.arguments.count == 2 { return child() }
-        Task { await parent() }
+        Task { exit(await parent()) }
     }
 
     // Child: a text field that reports its value on Return, and a long scrollable list.
@@ -33,6 +33,11 @@ import DuplixCore
         edit.submenu = NSMenu(title: "Edit")
         edit.submenu?.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         NSApp.mainMenu = menu
+        field.placeholderString = "搜索"
+        // No action or target. Only test local review, never activate this button.
+        let payment = NSButton(title: "确认付款", target: nil, action: nil)
+        payment.frame = NSRect(x: 275, y: 230, width: 115, height: 28)
+        window.contentView!.addSubview(payment)
         field.target = self
         field.action = #selector(submit)
         let list = NSTextView(frame: NSRect(x: 0, y: 0, width: 340, height: 4000))
@@ -42,7 +47,8 @@ import DuplixCore
         window.contentView!.addSubview(field)
         window.contentView!.addSubview(scroll)
         window.setFrameTopLeftPoint(NSPoint(x: 200, y: (NSScreen.screens[0].frame.height) - 120))
-        window.level = .floating
+        // Desktop.review resolves the owner of a normal-layer window at the click point.
+        window.level = .normal
         window.makeKeyAndOrderFront(nil)
         NSApp.activate()
         Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [self] _ in
@@ -51,8 +57,8 @@ import DuplixCore
     }
     @objc func submit() { print("value " + field.stringValue); fflush(stdout) }
 
-    func parent() async {
-        guard AXIsProcessTrusted() else { print("FAIL accessibility permission missing"); exit(12) }
+    func parent() async -> Int32 {
+        guard AXIsProcessTrusted() else { print("FAIL accessibility permission missing"); return 12 }
         let title = "Duplix probe " + UUID().uuidString.prefix(8)
         let child = Process()
         child.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
@@ -64,8 +70,11 @@ import DuplixCore
             let text = String(decoding: handle.availableData, as: UTF8.self)
             DispatchQueue.main.async { lines += text.split(separator: "\n").map(String.init) }
         }
-        try? child.run()
-        defer { child.terminate() }
+        do { try child.run() } catch { print("FAIL cannot launch child"); return 15 }
+        defer {
+            pipe.fileHandleForReading.readabilityHandler = nil
+            if child.isRunning { child.terminate() }
+        }
         NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .keyDown, .scrollWheel, .mouseMoved]) { [self] event in
             if event.cgEvent?.getIntegerValueField(.eventSourceUserData) == duplixEventTag { tagged += 1 } else { untagged += 1 }
         }
@@ -74,7 +83,7 @@ import DuplixCore
         guard let info = (CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]])?
                 .first(where: { $0[kCGWindowName as String] as? String == title }),
               let bounds = CGRect(dictionaryRepresentation: info[kCGWindowBounds as String] as! NSDictionary) else {
-            print("FAIL child window not found (screen recording permission?)"); exit(14)
+            print("FAIL child window not found (screen recording permission?)"); return 14
         }
         let display = CGDisplayBounds(CGMainDisplayID())
         let shot = Shot(jpeg: Data(), frame: display)
@@ -82,17 +91,42 @@ import DuplixCore
             (Int((p.x - display.minX) / display.width * 1000), Int((p.y - display.minY) / display.height * 1000))
         }
         let hands = Desktop()
+        defer {
+            hands.releaseAll()
+            hands.restoreParkedCursor()
+        }
         // Only these fixed test inputs are authorized, and only in the disposable child.
         func probe(_ action: ComputerAction) async throws -> ActionReceipt {
             guard NSWorkspace.shared.frontmostApplication?.processIdentifier == child.processIdentifier else {
-                throw Failure.interrupted
+                throw DeferredAction(reason: "Test window lost foreground focus")
+            }
+            switch action {
+            case .click(let x, let y, _, _), .scroll(.some(let x), .some(let y), _, _):
+                let point = shot.point(x, y)
+                guard bounds.contains(point),
+                      AccessibilityReader.windowOwnerPID(at: point, excluding: getpid()) == child.processIdentifier else {
+                    throw DeferredAction(reason: "Test point is not inside the child window")
+                }
+            default: break
             }
             let review = try await hands.review(action, on: shot)
-            guard review == nil || review?.pid == child.processIdentifier else { throw Failure.interrupted }
+            guard review == nil,
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == child.processIdentifier else {
+                throw DeferredAction(reason: "Unexpected approval or changed test target")
+            }
             return try await hands.perform(action, on: shot, approval: review)
         }
         do {
-            let fieldPoint = model(CGPoint(x: bounds.minX + 210, y: bounds.minY + 28 + 42 + 14))
+            let fieldPoint = model(CGPoint(x: bounds.minX + 140, y: bounds.minY + 28 + 42 + 14))
+            let buttonPoint = model(CGPoint(x: bounds.minX + 330, y: bounds.minY + 28 + 42 + 14))
+            let payment = ComputerAction.click(x: buttonPoint.0, y: buttonPoint.1, button: .left, count: 1)
+            guard let warning = try await hands.review(payment, on: shot),
+                  warning.pid == child.processIdentifier, warning.message.contains("确认付款") else {
+                print("FAIL payment button did not require local approval"); return 16
+            }
+            guard try await hands.review(.key(KeyCombo("cmd+t")), on: shot) == nil else {
+                print("FAIL opening a tab required local approval"); return 17
+            }
             _ = try await probe(.click(x: fieldPoint.0, y: fieldPoint.1, button: .left, count: 1))
             _ = try await probe(.type("草稿 draft", enter: false))
             _ = try await probe(.key(try KeyCombo("cmd+a")))
@@ -103,18 +137,18 @@ import DuplixCore
             try await Task.sleep(for: .milliseconds(700))
             do {
                 _ = try await probe(.key(try KeyCombo("cmd+q")))
-                print("FAIL cmd+q was not refused"); exit(4)
+                print("FAIL cmd+q was not refused"); return 4
             } catch is Refusal {}
         } catch {
-            print("FAIL \(error)"); exit(3)
+            print("FAIL \(error)"); return 3
         }
-        guard lines.contains("value 今日新闻 news") else { print("FAIL typed value: \(lines.filter { !$0.hasPrefix("scroll") })"); exit(5) }
+        guard lines.contains("value 今日新闻 news") else { print("FAIL typed value: \(lines.filter { !$0.hasPrefix("scroll") })"); return 5 }
         guard let last = lines.last(where: { $0.hasPrefix("scroll") }), let y = Int(last.dropFirst(7)), y > 100 else {
-            print("FAIL scroll did not move"); exit(6)
+            print("FAIL scroll did not move"); return 6
         }
-        guard tagged > 0 else { print("FAIL global monitor saw no tagged events"); exit(7) }
-        guard untagged == 0 else { print("FAIL \(untagged) synthetic events arrived untagged"); exit(8) }
-        print("PASS click, CJK typing, cmd+a, Return, scroll, cmd+q refused; \(tagged) tagged events, 0 untagged")
-        exit(0)
+        guard tagged > 0 else { print("FAIL global monitor saw no tagged events"); return 7 }
+        guard untagged == 0 else { print("FAIL \(untagged) synthetic events arrived untagged"); return 8 }
+        print("PASS payment reviewed, cmd+t and search unprompted, click, CJK typing, cmd+a, Return, scroll, cmd+q refused; \(tagged) tagged events, 0 untagged")
+        return 0
     }
 }

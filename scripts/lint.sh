@@ -3,7 +3,7 @@
 # Keep engineering rules in code (checked on every run) rather than docs or memory.
 #
 # Usage:
-#   ./scripts/lint.sh           # static policy checks + swift test (-warnings-as-errors) + probe compile checks
+#   ./scripts/lint.sh           # static policy checks + Rust checks + swift test (-warnings-as-errors) + probe compile checks
 #   ./scripts/lint.sh --static  # static policy checks only (fast, <1s)
 set -euo pipefail
 
@@ -22,7 +22,7 @@ pass() {
 
 # 1. Browser AX enablement flags (AXEnhancedUserInterface / AXManualAccessibility) must only be defined in
 #    DuplixCore/AccessibilityTree.swift and toggled inside Duplix/Accessibility.swift with restoreAll() + restoreAfterCrash().
-ax_flag_leaks="$(grep -rnE "AXEnhancedUserInterface|AXManualAccessibility" Sources/ \
+ax_flag_leaks="$(grep -rnE "AXEnhancedUserInterface|AXManualAccessibility" Sources/ crates/ \
   | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//' \
   | grep -v "^Sources/DuplixCore/AccessibilityTree\.swift:" \
   | grep -v "^Sources/Duplix/Accessibility\.swift:" || true)"
@@ -40,7 +40,7 @@ fi
 # 2. Centralize all raw Accessibility IPC inside Sources/Duplix/Accessibility.swift
 #    so messaging timeouts, blocked-app checks, and secure-field redaction cannot be bypassed.
 #    (AXIsProcessTrusted* permission checks are allowed in UI/permission entrypoints.)
-ax_leaks="$(grep -rnE "AXUIElement(Create|Copy|Set|Perform|Get|Is)" Sources/ \
+ax_leaks="$(grep -rnE "AXUIElement(Create|Copy|Set|Perform|Get|Is)" Sources/ crates/ \
   | grep -v "^Sources/Duplix/Accessibility\.swift:" || true)"
 if [[ -n "$ax_leaks" ]]; then
   echo "$ax_leaks" >&2
@@ -59,7 +59,7 @@ else
 fi
 
 # 4. Centralize all synthetic CGEvent posting inside Sources/Duplix/Desktop.swift and stamp duplixEventTag.
-cg_post_leaks="$(grep -rnE "\.post\(tap:|CGEventPost" Sources/ \
+cg_post_leaks="$(grep -rnE "\.post\(tap:|CGEventPost" Sources/ crates/ \
   | grep -v "^Sources/Duplix/Desktop\.swift:" || true)"
 if [[ -n "$cg_post_leaks" ]]; then
   echo "$cg_post_leaks" >&2
@@ -71,7 +71,7 @@ else
 fi
 
 # 5. Keep production sources free of stray print() calls (only PanelSelfTest.swift's --panel-test PASS line is allowed).
-print_leaks="$(grep -rnE "(^|[^a-zA-Z0-9_])print\(" Sources/ \
+print_leaks="$(grep -rnE "(^|[^a-zA-Z0-9_])print\(" Sources/ crates/ \
   | grep -v "^Sources/Duplix/Windows/PanelSelfTest\.swift:.*PASS " || true)"
 if [[ -n "$print_leaks" ]]; then
   echo "$print_leaks" >&2
@@ -81,7 +81,7 @@ else
 fi
 
 # 6. Never commit hardcoded secrets or machine-specific /Users/ paths in Sources/ or Tests/.
-secret_leaks="$(grep -rnE "(sk-[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{20,}|/Users/[A-Za-z0-9._-]+/)" Sources/ Tests/ || true)"
+secret_leaks="$(grep -rnE "(sk-[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{20,}|/Users/[A-Za-z0-9._-]+/)" Sources/ Tests/ crates/ || true)"
 if [[ -n "$secret_leaks" ]]; then
   echo "$secret_leaks" >&2
   fail "no-secrets-or-machine-paths" "Remove hardcoded API keys or personal /Users/ paths from Sources/ and Tests/."
@@ -99,7 +99,12 @@ if [[ "$mode" == "--static" ]]; then
   exit 0
 fi
 
-# 7. Compile and run all Swift unit + architecture contract tests with warnings treated as errors.
+# 7. Check both languages and link the tested Rust core into the Swift host.
+export PATH="$PATH:$HOME/.cargo/bin"
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+./scripts/build-rust.sh
 swift test -Xswiftc -warnings-as-errors
 pass "swift-test-warnings-as-errors"
 

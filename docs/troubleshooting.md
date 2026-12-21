@@ -2,6 +2,10 @@
 
 [返回首页](../README.md) · [模型配置](configuration.md) · [报告问题](../CONTRIBUTING.md)
 
+## 构建时找不到 Cargo 或 duplix_core
+
+先用 `cargo --version` 和 `rustc --version` 确认稳定版 Rust 工具链可用。若 Swift 链接时报 `library not found for -lduplix_core`，在项目根目录运行 `./scripts/build-rust.sh` 后再执行 SwiftPM 命令。跨架构打包请检查[所需的 Rust 目标](development.md)。
+
 ## 构建时找不到 Swift 或 macOS SDK
 
 在含有 `Package.swift` 的目录运行：
@@ -12,7 +16,7 @@ swift --version
 xcodebuild -version
 ```
 
-检查是否选中了带有 Swift 6 工具链的 Xcode。在 Xcode 设置中的 Locations 页面可以选择 Command Line Tools。若提示脚本没有执行权限，检查解压工具是否保留了权限。可在确认源码可信后运行 `chmod +x build.sh scripts/lint.sh Tests/Interaction/run.sh Tests/Live/run.sh`。
+检查是否选中了带有 Swift 6 工具链的 Xcode。在 Xcode 设置中的 Locations 页面可以选择 Command Line Tools。若提示脚本没有执行权限，检查解压工具是否保留了权限。可在确认源码可信后运行 `chmod +x build.sh scripts/build-rust.sh scripts/lint.sh Tests/Interaction/run.sh Tests/Live/run.sh`。
 
 ## 应用启动了，找不到窗口
 

@@ -2,68 +2,18 @@ import Foundation
 
 /// Detects no-op stalls and repeated action-state cycles without encoding app or site rules.
 public struct StallGuard: Sendable {
-    public enum ActionSignature: Equatable, Sendable {
-        case click(xBucket: Int, yBucket: Int, button: ComputerAction.Button, count: Int)
-        case clickElement(id: Int)
-        case move(xBucket: Int, yBucket: Int)
-        case drag(fx: Int, fy: Int, tx: Int, ty: Int)
-        case type(String, enter: Bool)
-        case typeElement(id: Int, text: String, enter: Bool)
-        case key(KeyCombo)
-        case scroll(xBucket: Int?, yBucket: Int?, dxSign: Int, dySign: Int)
-        case inspectUI(query: String?)
-        case openApp(String)
-
-        public init?(_ action: ComputerAction) {
-            func bucket(_ value: Int) -> Int { value / 20 }
-            func sign(_ value: Int) -> Int { value == 0 ? 0 : (value > 0 ? 1 : -1) }
-            switch action {
-            case .click(let x, let y, let button, let count):
-                self = .click(xBucket: bucket(x), yBucket: bucket(y), button: button, count: count)
-            case .clickElement(let id):
-                self = .clickElement(id: id)
-            case .move(let x, let y):
-                self = .move(xBucket: bucket(x), yBucket: bucket(y))
-            case .drag(let fx, let fy, let tx, let ty):
-                self = .drag(fx: bucket(fx), fy: bucket(fy), tx: bucket(tx), ty: bucket(ty))
-            case .type(let text, let enter):
-                self = .type(text, enter: enter)
-            case .typeElement(let id, let text, let enter):
-                self = .typeElement(id: id, text: text, enter: enter)
-            case .key(let combo):
-                self = .key(combo)
-            case .scroll(let x, let y, let dx, let dy):
-                self = .scroll(xBucket: x.map(bucket), yBucket: y.map(bucket), dxSign: sign(dx), dySign: sign(dy))
-            case .inspectUI(let query):
-                self = .inspectUI(query: query?.lowercased())
-            case .openApp(let name):
-                self = .openApp(name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
-            case .wait, .ask, .finish:
-                return nil
-            }
-        }
-    }
-
     public enum Assessment: Equatable, Sendable {
         case ok
         case warn(String)
         case stop(String)
     }
 
-    private struct Entry: Sendable {
-        let signature: ActionSignature
-        let before: [UInt8]
-        let beforeUIState: String?
-    }
-
+    private var state: String?
     public let unchangedWarnLimit: Int
     public let unchangedStopLimit: Int
     public let repeatWarnLimit: Int
     public let repeatStopLimit: Int
     public let windowSize: Int
-
-    private var unchangedStreak = 0
-    private var history: [Entry] = []
 
     public init(unchangedWarnLimit: Int = 2, unchangedStopLimit: Int = 4,
                 repeatWarnLimit: Int = 2, repeatStopLimit: Int = 3, windowSize: Int = 16) {
@@ -74,74 +24,35 @@ public struct StallGuard: Sendable {
         self.windowSize = windowSize
     }
 
-    public mutating func reset() {
-        unchangedStreak = 0
-        history.removeAll()
+    private struct Observation: Encodable {
+        let fingerprint: Data
+        let ui: String?
+        init(_ shot: Shot) {
+            fingerprint = Data(shot.fingerprint)
+            ui = shot.uiState
+        }
     }
 
-    /// Evaluates one completed turn against the frame before and after the executed actions.
+    private struct Request: Encodable {
+        let op = "progress"
+        let state: String?
+        let actions: [ComputerAction]
+        let before, after: Observation
+        let limits: [String: Int]
+    }
+
+    public mutating func reset() { state = nil }
+
     public mutating func record(actions: [ComputerAction], before: Shot, after: Shot) -> Assessment {
-        if actions.contains(where: { if case .ask = $0 { return true }; return false }) {
-            reset()
-            return .ok
+        let input = Request(state: state, actions: actions, before: Observation(before), after: Observation(after),
+                            limits: ["unchangedWarn": unchangedWarnLimit, "unchangedStop": unchangedStopLimit,
+                                     "repeatWarn": repeatWarnLimit, "repeatStop": repeatStopLimit, "window": max(0, windowSize)])
+        guard let reply: Rust.Transition = Rust.call(input) else { return .stop("无法检查任务进度，已停止。") }
+        state = reply.state
+        switch reply.decision.kind {
+        case "ok": return .ok
+        case "warn": return .warn(reply.decision.message ?? "")
+        default: return .stop(reply.decision.message ?? "无法检查任务进度，已停止。")
         }
-
-        let unchanged = after.visuallyUnchanged(from: before)
-        let signatures = actions.compactMap(ActionSignature.init)
-        let hasVisualAction = actions.contains(where: \.changesScreen)
-
-        // Pure waits do not count as stalled actions, but a visible screen update still clears any streak.
-        if signatures.isEmpty {
-            if !unchanged && (!before.fingerprint.isEmpty && !after.fingerprint.isEmpty || before.uiState != after.uiState) {
-                unchangedStreak = 0
-            }
-            return .ok
-        }
-
-        var maxRepeats = 0
-        let hasStateAnchor = !before.fingerprint.isEmpty || before.uiState != nil
-        if hasStateAnchor {
-            var uniqueSignatures: [ActionSignature] = []
-            for signature in signatures where !uniqueSignatures.contains(signature) {
-                uniqueSignatures.append(signature)
-            }
-            for signature in uniqueSignatures {
-                let entry = Entry(signature: signature, before: before.fingerprint, beforeUIState: before.uiState)
-                history.append(entry)
-                if history.count > windowSize {
-                    history.removeFirst(history.count - windowSize)
-                }
-                let matches = history.reduce(into: 0) { count, past in
-                    let sameVisual = Shot.fingerprintsMatch(past.before, before.fingerprint)
-                    let sameSemantic = past.beforeUIState != nil && past.beforeUIState == before.uiState
-                    if past.signature == signature && (sameVisual || sameSemantic) {
-                        count += 1
-                    }
-                }
-                if matches > maxRepeats { maxRepeats = matches }
-            }
-        }
-
-        if hasVisualAction {
-            if unchanged {
-                unchangedStreak += 1
-            } else {
-                unchangedStreak = 0
-            }
-        }
-
-        if unchangedStreak >= unchangedStopLimit {
-            return .stop("画面连续无变化，已停止。")
-        }
-        if maxRepeats >= repeatStopLimit {
-            return .stop("检测到重复循环且无进展，已停止。")
-        }
-        if unchangedStreak >= unchangedWarnLimit {
-            return .warn("Warning: the last \(unchangedStreak) actions produced no visible change on screen. Try a different approach, keyboard shortcut, or call ask_user.")
-        }
-        if maxRepeats >= repeatWarnLimit {
-            return .warn("Warning: you have repeated this same action on the same screen state without progress. Try a different approach (such as keyboard shortcuts) or call ask_user.")
-        }
-        return .ok
     }
 }

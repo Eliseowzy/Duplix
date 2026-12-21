@@ -11,6 +11,7 @@ case "${DUPLIX_ARCH:-$(uname -m)}" in
   universal) archs=(--arch arm64 --arch x86_64) ;;
   *) echo "unsupported arch: ${DUPLIX_ARCH:-}" >&2; exit 2 ;;
 esac
+./scripts/build-rust.sh
 product=Duplix
 swift build -c release "${archs[@]}" --product "$product"
 bin="$(swift build -c release "${archs[@]}" --show-bin-path)"

@@ -1152,3 +1152,27 @@ private final class RejectedRequestProtocol: URLProtocol, @unchecked Sendable {
         #expect(Assistant.explain(error) == ServiceIssue.invalidRequest.message)
     }
 }
+
+@Test @MainActor func browserSearchRunsThroughUntilFirstRiskyAction() async throws {
+    let live = Live(), hands = FakeHands()
+    hands.onReview = { action in
+        let isPayment = action == .clickElement(id: 7)
+        let label = isPayment ? "确认付款" : "地址栏和搜索栏"
+        let reason = ActionReview.reason(for: action, label: label, role: isPayment ? "button" : "input",
+                                         bundleID: "com.google.Chrome")
+        return reason.map { sampleReview($0) }
+    }
+    live.queue = [
+        tools(("hotkey", ["keys": ["cmd", "t"]]), ("hotkey", ["keys": ["cmd", "l"]]),
+              ("type", ["text": "支付流程", "press_enter": true])),
+        tools(("click_element", ["id": 7]), ("press_key", ["key": "return"]))
+    ]
+    let assistant = make(live, hands: hands)
+    assistant.start(.text("测试浏览器搜索"))
+    try await waitFor { assistant.awaitingLocalApproval }
+    let expected: [ComputerAction] = [.key(try KeyCombo("cmd+t")), .key(try KeyCombo("cmd+l")), .type("支付流程", enter: true)]
+    #expect(hands.actions == expected)
+    assistant.resolveLocalApproval(false)
+    try await waitFor { !assistant.busy }
+    #expect(hands.actions == expected)
+}

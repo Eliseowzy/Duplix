@@ -19,8 +19,8 @@ enum Input {
 /// Runs one conversation and owns observation cleanup. A question or deferred
 /// action ends the batch so the model sees fresh context before continuing.
 @MainActor final class Operator {
-    static let maxSteps = 100
-    static let maxConsecutiveDefers = 20
+    static let maxSteps = TaskBudget.maxSteps
+    static let maxConsecutiveDefers = TaskBudget.maxDefers
 
     private let conversation: Conversation
     private let hands: Hands
@@ -91,16 +91,9 @@ enum Input {
     }
 
     private var deadline = ContinuousClock.now
-    private var steps = 0
-    private var consecutiveDefers = 0
+    private var budget = TaskBudget()
+    private var steps: Int { budget.steps }
     private var stallGuard = StallGuard()
-
-    private struct Narration {
-        var output = ""
-        var last = ""
-        var count = 0
-        var emptyTurns = 0
-    }
 
     private func remaining() throws -> Duration {
         try Task.checkCancellation()
@@ -111,9 +104,8 @@ enum Input {
 
     private func check() throws { _ = try remaining() }
 
-    private func countStep() throws {
-        guard steps < Self.maxSteps else { throw Failure.limit }
-        steps += 1
+    private func countStep(invalid: Bool = false) throws {
+        guard budget.charge(invalid: invalid) else { throw Failure.limit }
     }
 
     func run(_ input: Input) async throws -> Outcome {
@@ -122,8 +114,7 @@ enum Input {
             eyes.cleanup()
         }
         deadline = .now + .seconds(seconds)
-        steps = 0
-        consecutiveDefers = 0
+        budget = TaskBudget()
         stallGuard.reset()
         var shot = try await begin(input)
         var narration = Narration()
@@ -186,19 +177,16 @@ enum Input {
 
     private func endTurn(_ state: inout Narration, shot: inout Shot) async throws -> Outcome? {
         let audio = takeSpeech()
-        let needsNudge = audio == nil && state.output.isEmpty
-        if needsNudge {
-            if !state.last.isEmpty || steps == 0 { return .answer(state.last) }
-            state.emptyTurns += 1
-            guard state.emptyTurns <= 2 else { throw Failure.stalled("模型未返回后续操作，已停止。") }
-        } else {
-            if audio == nil && state.count >= 3 { return .answer(state.output) }
-            state.emptyTurns = 0
-            if audio == nil { state.count += 1 }
+        let needsNudge: Bool
+        switch state.end(speech: audio != nil, steps: steps) {
+        case .answer(let answer): return .answer(answer)
+        case .stop: throw Failure.stalled("模型未返回后续操作，已停止。")
+        case .nudge: needsNudge = true
+        case .resume:
+            needsNudge = false
             if !state.output.isEmpty {
                 history?.add("模型回复", state.output)
                 progress(steps, state.output)
-                state.last = state.output
             }
             state.output = ""
         }
@@ -211,46 +199,29 @@ enum Input {
     }
 
     private struct Batch {
-        enum Boundary {
-            case deferred, asked, reviewed
-
-            var reason: String {
-                switch self {
-                case .deferred: "Skipped because the preceding action was skipped; check the next picture."
-                case .asked: "Skipped after ask_user. Reconsider this action using the user's answer."
-                case .reviewed: "Skipped after local confirmation. Check the new screen before continuing."
-                }
-            }
-        }
-        var boundary: Boundary?
+        var policy = BatchPolicy()
         var results = [(Call, String)]()
         var actions = [ComputerAction]()
-        var inspectionOnly: Bool {
-            boundary == nil && !actions.isEmpty && actions.allSatisfy {
-                if case .inspectUI = $0 { return true }
-                return false
-            }
-        }
     }
 
     private func executeBatch(_ calls: [Call], shot: inout Shot) async throws -> Outcome? {
         var batch = Batch()
         for call in calls {
             try check()
-            if let boundary = batch.boundary {
+            if let reason = batch.policy.skip {
                 let title = (try? ComputerAction(call)).map(Self.describe) ?? call.name
-                history?.add(title + "（已跳过）", boundary.reason, call: call)
-                batch.results.append((call, boundary.reason))
+                history?.add(title + "（已跳过）", reason, call: call)
+                batch.results.append((call, reason))
                 continue
             }
             let action: ComputerAction
             do {
                 action = try ComputerAction(call)
             } catch let invalid as ComputerAction.Invalid {
-                try countStep()
+                try countStep(invalid: true)
                 history?.add("无效动作", invalid.reason, call: call)
                 batch.results.append((call, "Not executed: " + invalid.reason))
-                if call.name == "ask_user" { batch.boundary = .asked }
+                try batch.policy.record(nil, call.name == "ask_user" ? .invalidQuestion : .invalid)
                 continue
             }
             history?.add(Self.describe(action), call: call)
@@ -259,14 +230,14 @@ enum Input {
             }
         }
         let previous = shot
-        if !batch.inspectionOnly { shot = try await refreshObservation(batch, after: previous) }
+        if !batch.policy.inspectionOnly { shot = try await refreshObservation(batch, after: previous) }
         try evaluateProgress(&batch, before: previous, after: shot)
-        if !batch.inspectionOnly, let last = batch.results.indices.last {
+        if !batch.policy.inspectionOnly, let last = batch.results.indices.last {
             batch.results[last].1 += "\n" + eyes.context()
         }
         try check()
         try await conversation.send(conversation.wire.results(batch.results, frame: shot.jpeg, audio: takeSpeech()))
-        if !batch.inspectionOnly { history?.capture(shot.jpeg) }
+        if !batch.policy.inspectionOnly { history?.capture(shot.jpeg) }
         watch()
         progress(steps, "思考中…")
         return nil
@@ -274,6 +245,7 @@ enum Input {
 
     private func executeAction(_ action: ComputerAction, call: Call, shot: Shot, batch: inout Batch) async throws -> Outcome? {
         let receipt: ActionReceipt
+        var status = BatchPolicy.Receipt.performed
         do {
             switch interruption.beginAction(action.scope, capturedAt: shot.capturedAt) {
             case .interrupted:
@@ -295,7 +267,6 @@ enum Input {
                 let start = ContinuousClock.now
                 guard let answer = await ask(question) else { throw Failure.interrupted }
                 deadline += start.duration(to: .now)
-                batch.boundary = .asked
                 receipt = ActionReceipt("User replied: " + answer)
             case .inspectUI(let query):
                 progress(steps + 1, Self.describe(action))
@@ -311,7 +282,7 @@ enum Input {
                     guard try await hands.review(action, on: shot) == review else {
                         throw DeferredAction(reason: "The target changed during confirmation. Check the new screen.")
                     }
-                    batch.boundary = .reviewed
+                    status = .reviewed
                 }
                 try check()
                 progress(steps + 1, Self.describe(action))
@@ -320,17 +291,17 @@ enum Input {
             batch.actions.append(action)
         } catch let deferred as DeferredAction {
             try check()
-            consecutiveDefers += 1
-            guard consecutiveDefers <= Self.maxConsecutiveDefers else { throw Failure.limit }
-            batch.boundary = .deferred
+            guard budget.charge(deferred: true) else { throw Failure.limit }
+            status = .deferred
             receipt = ActionReceipt("Skipped: " + deferred.reason)
             progress(steps, "画面已变化，重新确认…")
         } catch let refusal as Refusal {
+            status = status == .reviewed ? .reviewedRefusal : .refused
             receipt = ActionReceipt("Refused: " + refusal.reason)
         }
-        if batch.boundary != .deferred {
+        try batch.policy.record(action, status)
+        if !batch.policy.deferred {
             try countStep()
-            consecutiveDefers = 0
         }
         batch.results.append((call, receipt.message))
         history?.result(receipt.message, point: receipt.point)
@@ -339,21 +310,18 @@ enum Input {
 
     private func refreshObservation(_ batch: Batch, after shot: Shot) async throws -> Shot {
         try check()
-        if batch.boundary == .deferred {
+        if batch.policy.deferred {
             let resume = interruption.resumeDeadline(for: .mouseButton, capturedAt: shot.capturedAt)
             let delay = max(deferWait, resume.map { ContinuousClock.now.duration(to: $0) } ?? .zero)
             if delay > .zero { try await Task.sleep(for: delay) }
-        } else if batch.actions.contains(where: { action in
-            if case .wait = action { return true }
-            return action.changesScreen
-        }) {
+        } else if batch.policy.settle {
             try await eyes.settle()
         }
         return try await capture()
     }
 
     private func evaluateProgress(_ batch: inout Batch, before: Shot, after: Shot) throws {
-        guard batch.boundary != .deferred, !batch.actions.isEmpty, let last = batch.results.indices.last else { return }
+        guard !batch.policy.deferred, !batch.actions.isEmpty, let last = batch.results.indices.last else { return }
         let assessment = stallGuard.record(actions: batch.actions, before: before, after: after)
         var notes = [String]()
         if after.visuallyUnchanged(from: before), batch.actions.contains(where: \.changesScreen) {

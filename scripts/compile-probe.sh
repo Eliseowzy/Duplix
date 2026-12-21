@@ -11,4 +11,4 @@ else
   echo "Cannot find a DuplixCore debug build in $bin" >&2
   exit 1
 fi
-swiftc -parse-as-library -target "$(uname -m)-apple-macos14.0" "${core[@]}" "$@"
+swiftc -I Sources/CDuplix -L .build/rust -parse-as-library -target "$(uname -m)-apple-macos14.0" "${core[@]}" "$@"

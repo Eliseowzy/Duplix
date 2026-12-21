@@ -155,7 +155,7 @@ import DuplixCore
         model.resizePanel?(model.config ? 420 : 58)
     }
 
-    private func bindModel() {
+    private func bindModel(monitorInput: Bool) {
         model.showPointer = { [weak self] in self?.overlays.pointer($0) }
         model.showResults = { [weak self] in self?.overlays.show($0) }
         model.yieldFocus = { [weak self] in self?.yieldFocus() }
@@ -169,7 +169,7 @@ import DuplixCore
             if busy {
                 self?.historyWindow?.close()
                 self?.historyWindow = nil
-                self?.inputMonitor.start()
+                if monitorInput { self?.inputMonitor.start() }
             }
             self?.overlays.glow(busy)
             self?.statusItem?.button?.image = Self.menuBarIcon(busy: busy)
@@ -198,7 +198,7 @@ import DuplixCore
         inputMonitor.onRestoreCursor = { [weak self] parked in
             self?.model.restoreCursor(to: parked)
         }
-        inputMonitor.start()
+        if monitorInput { inputMonitor.start() }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -214,7 +214,7 @@ import DuplixCore
             } while !Task.isCancelled
         }
         setupPanel()
-        bindModel()
+        bindModel(monitorInput: !isPanelTest)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(reset), name: NSWorkspace.willSleepNotification, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(reset), name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
         DistributedNotificationCenter.default().addObserver(self, selector: #selector(reset), name: .init("com.apple.screenIsLocked"), object: nil)

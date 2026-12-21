@@ -2,7 +2,15 @@
 
 [返回首页](../README.md) · [架构](architecture.md) · [贡献指南](../CONTRIBUTING.md)
 
-以下命令均在项目根目录执行。需要 macOS 14 或更高版本和带 Swift 6 工具链的 Xcode。
+以下命令均在项目根目录执行。Rust 核心使用稳定版 Rust 和 Cargo，依赖版本见 [Cargo.lock](../Cargo.lock)。在 macOS、Windows 或 Linux 上可独立测试核心，无需 Swift、桌面权限或模型密钥。
+
+```sh
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+```
+
+构建桌面应用和运行 Swift 测试还需要 macOS 14 或更高版本及带 Swift 6 工具链的 Xcode。完整检查需要 Rust 的 rustfmt 和 Clippy。
 
 ## 日常检查
 
@@ -10,13 +18,16 @@
 ./scripts/lint.sh
 ```
 
-[检查脚本](../scripts/lint.sh)会检查无障碍访问、合成事件、日志和常见密钥格式，随后将 Swift 警告视为错误运行单元测试，最后只编译两个独立探针。无需提供模型密钥。只检查静态规则可用 `./scripts/lint.sh --static`，只运行某个测试可用：
+[检查脚本](../scripts/lint.sh)会检查无障碍访问、合成事件、日志和常见密钥格式，随后运行 Rust 格式检查、Clippy 和测试，编译 Rust 静态库，将 Swift 警告视为错误运行单元测试，最后编译两个独立探针。无需提供模型密钥。只检查静态规则可用 `./scripts/lint.sh --static`，只运行某个测试可用：
 
 ```sh
+./scripts/build-rust.sh
 swift test --filter urlShortenerStripsTrackingNoiseAndPreservesMeaningfulParams
 ```
 
 [GitHub Actions 工作流](../.github/workflows/ci.yml)在拉取请求、推送到 main 或手动触发时运行完整检查，用临时签名构建应用并核对许可证。工作流不执行真实桌面任务，也不需要模型密钥。
+
+直接使用 SwiftPM 时，首次构建、修改 Rust 源码或清理 `.build` 后都要先运行 `./scripts/build-rust.sh`。该脚本将优化后的静态库放在 `.build/rust`。常用的构建、检查和探针脚本已包含此步骤。
 
 ## 本地构建
 
@@ -25,7 +36,7 @@ swift test --filter urlShortenerStripsTrackingNoiseAndPreservesMeaningfulParams
 open .build/app/Duplix.app
 ```
 
-[构建脚本](../build.sh)会替换输出目录中的同名 Duplix.app。默认构建当前架构，可用 `DUPLIX_ARCH=universal` 构建通用版本，也接受 `arm64` 和 `x86_64`。默认会查找本机可用的签名身份，找不到时使用临时签名。以下命令可显式使用临时签名验证打包，不会执行公证或发布：
+[构建脚本](../build.sh)会替换输出目录中的同名 Duplix.app。默认构建当前架构，可用 `DUPLIX_ARCH=universal` 构建通用版本，也接受 `arm64` 和 `x86_64`。通用版本需要同时安装两个 Rust 目标，使用 rustup 时可运行 `rustup target add aarch64-apple-darwin x86_64-apple-darwin`。默认会查找本机可用的签名身份，找不到时使用临时签名。以下命令可显式使用临时签名验证打包，不会执行公证或发布：
 
 ```sh
 DUPLIX_SIGNING_IDENTITY=- ./build.sh .build/check
@@ -36,7 +47,7 @@ cmp LICENSE .build/check/Duplix.app/Contents/Resources/LICENSE
 
 ### 悬浮面板
 
-先退出正在运行的 Duplix。下列命令会打开测试面板，检查拖动、焦点、结果卡片和历史窗口。测试历史使用临时目录。
+在已解锁的交互式 macOS 桌面上运行。下列命令会打开测试面板，检查拖动、焦点、结果卡片和历史窗口。测试历史使用临时目录，自检进程跳过全局输入监听和快捷键注册。
 
 ```sh
 .build/app/Duplix.app/Contents/MacOS/Duplix --panel-test

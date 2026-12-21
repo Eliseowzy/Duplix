@@ -10,62 +10,30 @@ struct ActionReview: Equatable {
     let snapshot: ElementSnapshot?
     let hit: String?
 
-    private static let sensitive = [
-        "发送", "發送", "寄出", "发布", "發佈", "分享", "提交", "确认", "确定", "同意", "允许",
-        "付款", "支付", "转账", "汇款", "购买", "下单", "结算", "订阅", "充值", "授权", "结账",
-        "刪除", "購買", "下單", "轉帳", "轉賬", "確認", "傳送", "安裝", "下載",
-        "删除", "移除", "清空", "清除", "废纸篓", "抹掉", "覆盖", "替换", "卸载", "丢弃",
-        "登录", "登入", "注册", "安装", "下载", "上传", "保存", "邀请",
-        "send", "publish", "post", "share", "submit", "confirm", "allow", "accept", "agree",
-        "pay", "transfer", "purchase", "buy", "checkout", "placeorder", "subscribe", "authorize",
-        "delete", "remove", "trash", "erase", "clear", "discard", "replace", "overwrite",
-        "signin", "login", "signup", "install", "download", "upload", "save", "invite",
-        "booknow", "ordernow", "proceed", "continue", "继续", "预订", "立即订购"
-    ]
-
-    private static func sensitiveLabel(_ label: String) -> Bool {
-        let words = label.folding(options: [.caseInsensitive, .widthInsensitive, .diacriticInsensitive],
-                                  locale: Locale(identifier: "en_US_POSIX"))
-            .components(separatedBy: CharacterSet.alphanumerics.inverted)
-        let compact = words.joined()
-        return compact.isEmpty || words.contains("ok") || sensitive.contains { compact.contains($0) }
+    private static func kind(_ bundleID: String?) -> ComputerAction.ApplicationKind {
+        guard let id = bundleID else { return .other }
+        if ManualAccessibilityLedger.chromiumBrowsers.contains(id) { return .browser }
+        switch id.lowercased() {
+        case "com.apple.safari", "com.apple.safaritechnologypreview", "org.mozilla.firefox", "org.mozilla.firefoxdeveloperedition":
+            return .browser
+        case "com.apple.ichat", "com.tencent.xinwechat", "com.tencent.qq", "com.tinyspeck.slackmacgap",
+             "com.microsoft.teams", "com.microsoft.teams2", "com.hnc.discord", "ru.keepcoder.telegram",
+             "com.whatsapp", "com.facebook.archon", "org.whispersystems.signal-desktop", "com.openai.chat":
+            return .chat
+        case "com.apple.mail", "com.microsoft.outlook", "org.mozilla.thunderbird": return .mail
+        case "com.apple.finder": return .files
+        default: return .other
+        }
     }
 
-    static func reason(for action: ComputerAction, label: String?) -> String? {
-        switch action {
-        case .click, .clickElement:
-            guard let label, !label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                return "无法辨认点击目标"
-            }
-            if sensitiveLabel(label) { return "点击可能提交或更改数据的控件" }
-            if case .click(_, _, _, let count) = action, count > 1 { return "连续点击 \(count) 次" }
-        case .drag:
-            return "拖动对象，可能移动或删除内容"
-        case .type(let text, let enter), .typeElement(_, let text, let enter):
-            if enter || text.rangeOfCharacter(from: .newlines) != nil {
-                return "输入文字并发送回车，可能直接提交"
-            }
-            if let label, sensitiveLabel(label) { return "向敏感控件输入文字" }
-        case .key(let combo):
-            if combo.forbidden { return nil } // Always refused by Desktop, even with consent.
-            switch combo.key {
-            case .code(36): return "按回车，可能发送或提交"
-            case .code(51), .code(117): return "按删除键，可能移除文件或内容"
-            case .code(49): return "按空格，可能触发当前控件"
-            case .character(let key):
-                if let label, sensitiveLabel(label) { return "向敏感控件发送按键" }
-                if combo.flags == .maskCommand && "acfl".contains(key) { return nil }
-                if !combo.flags.intersection([.maskCommand, .maskControl, .maskAlternate]).isEmpty {
-                    return "执行快捷键，可能提交或更改数据"
-                }
-            default:
-                if !combo.flags.intersection([.maskCommand, .maskControl, .maskAlternate]).isEmpty {
-                    return "执行组合键，可能更改数据"
-                }
-            }
-        default: break
+    static func reason(for action: ComputerAction, label: String?, role: String = "",
+                       bundleID: String? = nil, defaultButton: String? = nil) -> String? {
+        func fold(_ value: String?) -> String? {
+            AccessibilityText.clean(value)?.folding(options: [.caseInsensitive, .widthInsensitive, .diacriticInsensitive],
+                                                      locale: Locale(identifier: "en_US_POSIX"))
         }
-        return nil
+        return action.reviewReason(foldedLabel: fold(label), role: role, app: kind(bundleID),
+                                   defaultButton: fold(defaultButton))
     }
 
     static func describe(_ action: ComputerAction) -> String {
@@ -87,6 +55,17 @@ struct ActionReview: Equatable {
                 return prefix + ([36: "Return", 49: "Space", 51: "Delete", 117: "Forward Delete"][Int(code)] ?? "键码 \(code)")
             }
         default: return ""
+        }
+    }
+}
+
+extension ComputerAction {
+    var sendsReturn: Bool {
+        switch self {
+        case .key(let combo): return combo.key == .code(36)
+        case .type(let text, let enter), .typeElement(_, let text, let enter):
+            return enter || text.rangeOfCharacter(from: .newlines) != nil
+        default: return false
         }
     }
 }
