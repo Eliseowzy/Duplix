@@ -78,9 +78,12 @@ Tests/Interaction/run.sh
 
 兼容模式通过 `DUPLIX_COMPATIBLE_API` 选择协议，可选 `chat`（默认）或 `responses`。`--ping` 测试文字往返，`--tool-ping` 使用合成画面和模拟动作。两者都不读取或操作真实桌面。
 
+兼容模式还支持 `--models`，无需提供模型 ID。它会列出模型 ID、建议的协议和思考强度。使用 `DUPLIX_EFFORT` 指定强度时，Chat Completions 发送 `reasoning_effort`，Responses API 发送 `reasoning.effort`。省略该变量时使用服务默认值。
+
 ```sh
 DUPLIX_SERVICE=gemini Tests/Live/run.sh --ping
 DUPLIX_SERVICE=openai-responses Tests/Live/run.sh --tool-ping
+DUPLIX_SERVICE=openai-compatible DUPLIX_BASE_URL=http://127.0.0.1:1234/v1 Tests/Live/run.sh --models
 DUPLIX_SERVICE=openai-compatible DUPLIX_BASE_URL=http://127.0.0.1:1234/v1 DUPLIX_MODEL=your-model Tests/Live/run.sh --tool-ping
 DUPLIX_SERVICE=openai-compatible DUPLIX_COMPATIBLE_API=responses DUPLIX_BASE_URL=http://127.0.0.1:1234/v1 DUPLIX_MODEL=your-model Tests/Live/run.sh --tool-ping
 DUPLIX_SERVICE=deepseek Tests/Live/run.sh --tool-ping

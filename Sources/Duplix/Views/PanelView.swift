@@ -35,7 +35,7 @@ struct PanelView: View {
 
     private var caption: String { model.status.isEmpty ? model.answer : model.status }
     private var height: CGFloat {
-        if model.config { return 420 }
+        if model.config { return model.profile.service == .openAICompatible ? 504 : 420 }
         if model.consentNeeded { return 300 }
         if model.awaitingLocalApproval { return 230 }
         if !model.prompt.isEmpty { return 190 }

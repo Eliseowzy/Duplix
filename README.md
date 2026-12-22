@@ -63,7 +63,7 @@ open .build/app/Duplix.app
 | Qwen Omni Realtime | 支持 | 支持 | 实时 |
 | OpenAI Realtime | 支持 | 支持 | 实时 |
 | OpenAI Responses | 支持 | 不支持 | 按轮请求，预设 `gpt-5.4-mini` |
-| OpenAI 兼容 | 支持 | 不支持 | 自定义接口和模型 ID，可选 Chat Completions 或 Responses API |
+| OpenAI 兼容 | 支持 | 不支持 | 可发现模型、设置思考强度，支持 Chat Completions 和 Responses API |
 | DeepSeek | 支持 | 不支持 | 按轮请求，可调思考强度 |
 
 上表描述 Duplix 的接入方式。具体模型能否使用取决于账户权限和服务端支持。详见[模型 ID、地域和密钥配置](docs/configuration.md)。

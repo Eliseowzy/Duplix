@@ -315,6 +315,7 @@ fn credentials_can_only_target_allowed_hosts() {
         workspace: "ws1".into(),
         region: "cn-beijing".into(),
         effort: "low".into(),
+        compatible_effort: None,
         model: "ok".into(),
     };
     assert!(p.endpoint().is_some());
@@ -404,6 +405,7 @@ fn openai_responses_uses_stateless_http_and_stops_on_refusal() {
         service: Service::OpenAiResponses,
         model: "custom-model".into(),
         effort: "max".into(), // Previously selected for DeepSeek.
+        compatible_effort: None,
         workspace: String::new(),
         region: String::new(),
     };

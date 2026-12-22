@@ -38,7 +38,7 @@ public enum CompatibleAPI: String, Codable, CaseIterable, Sendable {
         }
     }
 
-    fileprivate var suffix: String {
+    var suffix: String {
         switch self {
         case .chat: "/chat/completions"
         case .responses: "/responses"
@@ -49,10 +49,37 @@ public enum CompatibleAPI: String, Codable, CaseIterable, Sendable {
 public struct Profile: Codable, Equatable, Sendable {
     public static let effortLevels = ["low", "high", "max"]
 
-    public var service: Service = .gemini
-    public var model = Service.gemini.model
-    public var baseURL = ""
-    public var compatibleAPI: CompatibleAPI
+    public var service: Service = .gemini {
+        didSet { if service != oldValue { resetCompatibleModel() } }
+    }
+    public var model = Service.gemini.model {
+        didSet { if model != oldValue { resetCompatibleModel() } }
+    }
+    public var baseURL = "" {
+        didSet { if baseURL != oldValue { resetCompatibleModel() } }
+    }
+    public var compatibleAPI: CompatibleAPI {
+        didSet { if compatibleAPI != oldValue { compatibleEffort = "" } }
+    }
+    /// An empty effort leaves the decision to the server. An empty list means no reasoning.
+    public var compatibleEffort = ""
+    public private(set) var compatibleLevels: [String]?
+
+    private mutating func resetCompatibleModel() {
+        compatibleEffort = ""
+        compatibleLevels = nil
+    }
+
+    public mutating func select(_ item: CompatibleModel) {
+        model = item.id
+        if let api = item.preferredAPI { compatibleAPI = api }
+        compatibleLevels = item.levels
+        if !availableEfforts.contains(compatibleEffort) { compatibleEffort = "" }
+    }
+
+    public var availableEfforts: [String] {
+        compatibleLevels ?? ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
+    }
     /// Optional for Qwen: empty uses the region's shared endpoint.
     public var workspace = ""
     public var region = "cn-beijing"
@@ -77,6 +104,8 @@ public struct Profile: Codable, Equatable, Sendable {
         model = try c.decodeIfPresent(String.self, forKey: .model) ?? service.model
         baseURL = try c.decodeIfPresent(String.self, forKey: .baseURL) ?? ""
         compatibleAPI = try c.decodeIfPresent(CompatibleAPI.self, forKey: .compatibleAPI) ?? .chat
+        compatibleLevels = try c.decodeIfPresent([String].self, forKey: .compatibleLevels)
+        compatibleEffort = try c.decodeIfPresent(String.self, forKey: .compatibleEffort) ?? ""
         workspace = try c.decodeIfPresent(String.self, forKey: .workspace) ?? ""
         region = try c.decodeIfPresent(String.self, forKey: .region) ?? "cn-beijing"
         effort = try c.decodeIfPresent(String.self, forKey: .effort) ?? "low"
@@ -99,13 +128,22 @@ public struct Profile: Codable, Equatable, Sendable {
 
     private static let loopback = ["localhost", "127.0.0.1", "[::1]"]
     public var permitsEmptyKey: Bool {
-        guard service == .openAICompatible, let endpoint,
+        guard service == .openAICompatible, let endpoint = compatibleEndpoint,
               let host = URLComponents(url: endpoint, resolvingAgainstBaseURL: false)?.host else { return false }
         return Self.loopback.contains(host)
     }
 
     // Parse custom URLs with the same URL implementation used for the request.
     public var compatibleEndpoint: URL? {
+        compatibleURL(suffix: compatibleAPI.suffix)
+    }
+
+    public var modelsEndpoint: URL? {
+        guard service == .openAICompatible else { return nil }
+        return compatibleURL(suffix: "/models")
+    }
+
+    private func compatibleURL(suffix: String) -> URL? {
         let raw = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard raw.utf8.count <= 2048,
               raw.utf8.allSatisfy({ (33...126).contains($0) }),
@@ -124,10 +162,11 @@ public struct Profile: Codable, Equatable, Sendable {
         while path.hasSuffix("/") { path.removeLast() }
         if path.isEmpty { path = "/v1" }
         // An explicitly pasted endpoint can be reused when switching protocols.
-        if let previous = CompatibleAPI.allCases.first(where: { path.hasSuffix($0.suffix) }) {
-            path.removeLast(previous.suffix.count)
+        let suffixes = CompatibleAPI.allCases.map(\.suffix) + ["/models"]
+        if let previous = suffixes.first(where: { path.hasSuffix($0) }) {
+            path.removeLast(previous.count)
         }
-        parts.path = path + compatibleAPI.suffix
+        parts.path = path + suffix
         return parts.url
     }
 }
@@ -164,6 +203,10 @@ public struct Wire {
     public func setup(instructions: String, functions: [Object]) -> Object {
         var fields = profile.fields
         fields["service"] = codec.rawValue
+        if profile.service == .openAICompatible && !profile.compatibleEffort.isEmpty &&
+            profile.availableEfforts.contains(profile.compatibleEffort) {
+            fields["compatible_effort"] = profile.compatibleEffort
+        }
         return Rust.json(["op": "setup", "profile": fields, "instructions": instructions, "functions": functions]) ?? [:]
     }
 

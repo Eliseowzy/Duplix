@@ -69,7 +69,7 @@ import DuplixCore
         let env = ProcessInfo.processInfo.environment
         guard CommandLine.arguments.count == 2,
               let service = resolveService(env["DUPLIX_SERVICE"], env: env) else {
-            print("usage: [DUPLIX_SERVICE=gemini|qwen|openai|openai-responses|openai-compatible|deepseek] [DUPLIX_BASE_URL=...] [DUPLIX_MODEL=...] [DUPLIX_EFFORT=low|high|max] [DUPLIX_TRACE_DIR=...] <API_KEY>=... live (--ping | --tool-ping | <goal>)")
+            print("usage: [DUPLIX_SERVICE=gemini|qwen|openai|openai-responses|openai-compatible|deepseek] [DUPLIX_BASE_URL=...] [DUPLIX_MODEL=...] [DUPLIX_EFFORT=...] [DUPLIX_TRACE_DIR=...] <API_KEY>=... live (--models | --ping | --tool-ping | <goal>)")
             exit(2)
         }
 
@@ -77,7 +77,6 @@ import DuplixCore
         profile.model = env["DUPLIX_MODEL"].flatMap { $0.isEmpty ? nil : $0 } ?? service.model
         if let region = env["DUPLIX_REGION"], !region.isEmpty { profile.region = region }
         if let workspace = env["DUPLIX_WORKSPACE"], !workspace.isEmpty { profile.workspace = workspace }
-        if let effort = env["DUPLIX_EFFORT"], !effort.isEmpty { profile.effort = effort }
         if service == .openAICompatible {
             guard let api = CompatibleAPI(rawValue: env["DUPLIX_COMPATIBLE_API"] ?? "chat") else {
                 print("DUPLIX_COMPATIBLE_API 必须为 chat 或 responses")
@@ -87,13 +86,40 @@ import DuplixCore
             profile.baseURL = env["DUPLIX_BASE_URL"] ?? ""
             print("API \(api.title)")
         }
+        if let effort = env["DUPLIX_EFFORT"], !effort.isEmpty {
+            if service == .openAICompatible {
+                guard profile.availableEfforts.contains(effort) else {
+                    print("不支持的思考强度")
+                    exit(2)
+                }
+                profile.compatibleEffort = effort
+            } else {
+                profile.effort = effort
+            }
+        }
         let key = resolveKey(for: service, env: env) ?? ""
+        let arg = CommandLine.arguments[1]
+        if arg == "--models" {
+            guard profile.modelsEndpoint != nil, !key.isEmpty || profile.permitsEmptyKey else {
+                print("请设置 openai-compatible、接口地址及对应的密钥。")
+                exit(2)
+            }
+            do {
+                let models = try await ModelDiscovery.fetch(profile: profile, draft: key)
+                for item in models {
+                    print(item.id, item.preferredAPI?.rawValue ?? "-", item.levels?.joined(separator: ",") ?? "-")
+                }
+                exit(models.isEmpty ? 1 : 0)
+            } catch {
+                print("FAIL models:", Failure.userMessage(error))
+                exit(1)
+            }
+        }
         guard profile.endpoint != nil, !key.isEmpty || profile.permitsEmptyKey else {
             print("请检查模型 ID、服务地址和对应的 API Key。")
             exit(2)
         }
 
-        let arg = CommandLine.arguments[1]
         let extra = profile.service == .deepSeek ? " · effort=\(profile.effort)" : ""
         print("MODEL \(profile.service.rawValue) · \(profile.model)\(extra)")
 

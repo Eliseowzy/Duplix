@@ -3,6 +3,7 @@ import DuplixCore
 
 struct SettingsView: View {
     @ObservedObject var model: Assistant
+    @State private var showingModels = false
 
     private func settingRow(_ label: String, @ViewBuilder content: () -> some View) -> some View {
         HStack(spacing: 10) {
@@ -50,7 +51,35 @@ struct SettingsView: View {
         }
     }
 
+    private var compatibleEffort: some View {
+        let levels = model.profile.availableEfforts
+        let effort = model.profile.compatibleEffort
+        return settingRow("思考强度") {
+            if levels.isEmpty {
+                Text("此模型不支持调节").foregroundStyle(.secondary)
+            } else {
+                settingMenu(effort.isEmpty ? "服务默认" : effort) {
+                    Picker("思考强度", selection: $model.profile.compatibleEffort) {
+                        Text("服务默认").tag("")
+                        ForEach(levels, id: \.self) { Text(verbatim: $0).tag($0) }
+                    }.labelsHidden()
+                }
+            }
+        }
+    }
+
     var body: some View {
+        if showingModels, let url = model.profile.modelsEndpoint {
+            ModelPicker(profile: model.profile, draft: model.secret) { item in
+                if let item { model.selectDiscoveredModel(item, from: url) }
+                showingModels = false
+            }
+        } else {
+            settings
+        }
+    }
+
+    private var settings: some View {
         VStack(alignment: .leading, spacing: 10) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
@@ -74,12 +103,24 @@ struct SettingsView: View {
                             }
                             settingRow("接口地址") { TextField("https://example.com/v1", text: $model.profile.baseURL) }
                         }
-                        settingRow("模型 ID") { TextField("模型 ID", text: $model.profile.model) }
+                        settingRow("模型 ID") {
+                            HStack {
+                                TextField("模型 ID", text: $model.profile.model)
+                                if model.profile.service == .openAICompatible {
+                                    Button("发现模型") { showingModels = true }
+                                        .controlSize(.small)
+                                        .disabled(model.profile.modelsEndpoint == nil)
+                                        .help(model.profile.modelsEndpoint?.absoluteString ?? "请先填写接口地址")
+                                }
+                            }
+                        }
                         if model.profile.service == .qwen {
                             settingRow("地域") { regionMenu($model.profile.region) }
                             settingRow("业务空间") { TextField("可选 · 百炼业务空间 ID", text: $model.profile.workspace) }
                         } else if model.profile.service == .deepSeek {
                             settingRow("思考强度") { effortMenu($model.profile.effort) }
+                        } else if model.profile.service == .openAICompatible {
+                            compatibleEffort
                         }
                         settingRow("API Key") {
                             SecureField(model.profile.permitsEmptyKey ? "本机可留空，优先使用已保存的密钥" : "留空使用已保存的密钥",

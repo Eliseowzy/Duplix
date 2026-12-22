@@ -16,11 +16,27 @@ extension Assistant {
 
     var draftKey: String { secret.trimmingCharacters(in: .whitespacesAndNewlines) }
 
+    func selectDiscoveredModel(_ item: CompatibleModel, from source: URL) {
+        guard profile.modelsEndpoint == source else { return }
+        // A key typed for this catalog can be used for the explicit selection.
+        // Never copy a saved Keychain item to a different model or protocol.
+        let draft = secret
+        var selected = profile
+        selected.select(item)
+        profile = selected
+        secret = draft
+    }
+
     var configurationIssue: String? {
         if profile.service == .openAICompatible && profile.compatibleEndpoint == nil {
             return "请填写 HTTPS 接口地址，本机可用 HTTP。地址中请勿包含密钥或查询参数。"
         }
+        if profile.service == .openAICompatible && profile.model.isEmpty {
+            return "点击「发现模型」或手动填写模型 ID。"
+        }
         if !profile.validModelID { return "请填写有效的模型 ID" }
+        if profile.service == .openAICompatible && !profile.compatibleEffort.isEmpty &&
+            !profile.availableEfforts.contains(profile.compatibleEffort) { return "请选择模型支持的思考强度" }
         if profile.service == .deepSeek && !profile.validEffort { return "请选择有效的思考强度" }
         if profile.endpoint == nil { return "请检查业务空间 ID 和地域" }
         if !secret.isEmpty && (draftKey.isEmpty || draftKey.contains(where: { $0.isWhitespace })) {

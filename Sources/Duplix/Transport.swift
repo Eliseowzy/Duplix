@@ -141,6 +141,32 @@ private func makeSession(configuration: URLSessionConfiguration? = nil) -> URLSe
     return URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
 }
 
+enum ModelDiscovery {
+    static func fetch(profile: Profile, draft: String,
+                      configuration: URLSessionConfiguration? = nil) async throws -> [CompatibleModel] {
+        guard let url = profile.modelsEndpoint else { throw Failure.protocolError }
+        var key = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if draft.isEmpty && profile.validModelID {
+            key = try Vault.secret(for: profile)
+        }
+        guard (!key.isEmpty || (draft.isEmpty && profile.permitsEmptyKey)),
+              !key.contains(where: { $0.isWhitespace }) else { throw Failure.key }
+        var request = URLRequest(url: url, timeoutInterval: 20)
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if !key.isEmpty { request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization") }
+        let session = makeSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let (data, response) = try await session.data(for: request)
+        try Task.checkCancellation()
+        guard let http = response as? HTTPURLResponse else { throw Failure.connection }
+        guard (200...299).contains(http.statusCode) else {
+            throw Failure.server(ServiceIssue(code: nil, status: http.statusCode))
+        }
+        guard let models = try? CompatibleModel.parse(data) else { throw Failure.protocolError }
+        return models
+    }
+}
+
 @MainActor protocol Conversation: AnyObject {
     var wire: Wire { get }
     func send(_ events: [Object]) async throws

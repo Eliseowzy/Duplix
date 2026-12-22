@@ -26,6 +26,7 @@ pub struct Profile {
     pub service: Service,
     pub model: String,
     pub effort: String,
+    pub compatible_effort: Option<String>,
     pub workspace: String,
     pub region: String,
 }
@@ -74,6 +75,9 @@ impl Profile {
         if self.service == Service::OpenAiCompatible {
             let mut body = json!({"model":self.model, "stream":false,
                 "messages":[{"role":"system","content":instructions}]});
+            if let Some(effort) = &self.compatible_effort {
+                body["reasoning_effort"] = json!(effort);
+            }
             if !functions.is_empty() {
                 body["tools"] = V::Array(
                     functions
@@ -115,6 +119,9 @@ impl Profile {
                     // The client replays the complete output locally.
                     body["store"] = json!(false);
                     body["include"] = json!(["reasoning.encrypted_content"]);
+                    if let Some(effort) = &self.compatible_effort {
+                        body["reasoning"] = json!({"effort":effort});
+                    }
                 } else {
                     body["reasoning"] = json!({"effort":self.effort});
                 }

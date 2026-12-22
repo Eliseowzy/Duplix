@@ -32,7 +32,12 @@ Duplix 通过 `POST /v1/responses` 发起请求。每轮会带上任务上下文
 
 ## 连接 OpenAI 兼容服务
 
-在「模型服务」中选择「OpenAI 兼容」，再从「接口协议」选择 Chat Completions 或 Responses API。旧配置默认使用 Chat Completions。填写服务商的接口地址和模型 ID，最后填写该服务的 API Key。模型 ID 可包含 `/` 和 `:`，例如 `org/vision:latest`。请选择同时支持图像输入和函数调用的模型。
+在「模型服务」中选择「OpenAI 兼容」，再从「接口协议」选择 Chat Completions 或 Responses API。旧配置默认使用 Chat Completions。
+
+1. 填写接口地址和 API Key，点「发现模型」。Duplix 只在点击发现或刷新时请求模型列表。例如，地址为 `https://example.com/gateway/v1` 时，请求为 `GET /gateway/v1/models`，不发送屏幕或对话。
+2. 按名称或 ID 搜索，选择支持图像输入和工具调用的模型。如果服务只声明一种可用的原生协议，选择模型时会自动切换。网关没有提供列表时，可返回手动填写模型 ID，例如 `org/vision:latest`。
+3. 在「思考强度」中选择档位。选「服务默认」时不会发送强度参数。网关提供的 `reasoning_levels` 与 `supported_reasoning_levels` 会合并去重。没有档位信息时显示常用选项，实际可用档位取决于服务。明确声明不支持推理的模型无法调节。
+4. 测试连接，保存配置。更换模型、地址或协议会重置思考强度。发现模型时手动输入的密钥会保留给本次选择，钥匙串中其他模型的密钥不会自动复制过来。
 
 | 输入的地址 | Chat Completions 请求路径 | Responses API 请求路径 |
 | --- | --- | --- |
