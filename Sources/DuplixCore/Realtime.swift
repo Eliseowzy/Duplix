@@ -4,6 +4,8 @@ public enum Service: String, Codable, CaseIterable, Sendable {
     case gemini = "Gemini Live"
     case qwen = "Qwen Omni Realtime"
     case openAI = "OpenAI Realtime"
+    case openAIResponses = "OpenAI Responses"
+    case openAICompatible = "OpenAI 兼容"
     case deepSeek = "DeepSeek"
 
     public var model: String {
@@ -11,13 +13,36 @@ public enum Service: String, Codable, CaseIterable, Sendable {
         case .gemini: "gemini-4-live"
         case .qwen: "qwen3.8-omni-flash-realtime"
         case .openAI: "gpt-realtime-2.1"
+        case .openAIResponses: "gpt-5.4-mini"
+        case .openAICompatible: ""
         case .deepSeek: "deepseek-flash"
         }
     }
 
     /// Full-duplex realtime WebSocket services support native audio input and continuous frame streaming.
     public var isRealtime: Bool {
-        self != .deepSeek
+        switch self {
+        case .gemini, .qwen, .openAI: true
+        case .openAIResponses, .openAICompatible, .deepSeek: false
+        }
+    }
+}
+
+public enum CompatibleAPI: String, Codable, CaseIterable, Sendable {
+    case chat, responses
+
+    public var title: String {
+        switch self {
+        case .chat: "Chat Completions"
+        case .responses: "Responses API"
+        }
+    }
+
+    fileprivate var suffix: String {
+        switch self {
+        case .chat: "/chat/completions"
+        case .responses: "/responses"
+        }
     }
 }
 
@@ -26,6 +51,8 @@ public struct Profile: Codable, Equatable, Sendable {
 
     public var service: Service = .gemini
     public var model = Service.gemini.model
+    public var baseURL = ""
+    public var compatibleAPI: CompatibleAPI
     /// Optional for Qwen: empty uses the region's shared endpoint.
     public var workspace = ""
     public var region = "cn-beijing"
@@ -33,9 +60,12 @@ public struct Profile: Codable, Equatable, Sendable {
     public var effort = "low"
 
     public init(service: Service = .gemini, model: String? = nil, workspace: String = "",
-                region: String = "cn-beijing", effort: String = "low") {
+                region: String = "cn-beijing", effort: String = "low", baseURL: String = "",
+                compatibleAPI: CompatibleAPI = .chat) {
         self.service = service
         self.model = model ?? service.model
+        self.baseURL = baseURL
+        self.compatibleAPI = compatibleAPI
         self.workspace = workspace
         self.region = region
         self.effort = effort
@@ -45,6 +75,8 @@ public struct Profile: Codable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         service = try c.decodeIfPresent(Service.self, forKey: .service) ?? .gemini
         model = try c.decodeIfPresent(String.self, forKey: .model) ?? service.model
+        baseURL = try c.decodeIfPresent(String.self, forKey: .baseURL) ?? ""
+        compatibleAPI = try c.decodeIfPresent(CompatibleAPI.self, forKey: .compatibleAPI) ?? .chat
         workspace = try c.decodeIfPresent(String.self, forKey: .workspace) ?? ""
         region = try c.decodeIfPresent(String.self, forKey: .region) ?? "cn-beijing"
         effort = try c.decodeIfPresent(String.self, forKey: .effort) ?? "low"
@@ -60,7 +92,44 @@ public struct Profile: Codable, Equatable, Sendable {
 
     public var validModelID: Bool { validation["validModel"] as? Bool ?? false }
     public var validEffort: Bool { Self.effortLevels.contains(effort) }
-    public var endpoint: URL? { (validation["endpoint"] as? String).flatMap(URL.init(string:)) }
+    public var endpoint: URL? {
+        if service == .openAICompatible { return validModelID ? compatibleEndpoint : nil }
+        return (validation["endpoint"] as? String).flatMap(URL.init(string:))
+    }
+
+    private static let loopback = ["localhost", "127.0.0.1", "[::1]"]
+    public var permitsEmptyKey: Bool {
+        guard service == .openAICompatible, let endpoint,
+              let host = URLComponents(url: endpoint, resolvingAgainstBaseURL: false)?.host else { return false }
+        return Self.loopback.contains(host)
+    }
+
+    // Parse custom URLs with the same URL implementation used for the request.
+    public var compatibleEndpoint: URL? {
+        let raw = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard raw.utf8.count <= 2048,
+              raw.utf8.allSatisfy({ (33...126).contains($0) }),
+              !raw.contains("\\"), !raw.contains("%"),
+              var parts = URLComponents(string: raw, encodingInvalidCharacters: false),
+              let host = parts.host?.lowercased(), !host.isEmpty,
+              parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil,
+              (1...65535).contains(parts.port ?? 443),
+              let scheme = parts.scheme?.lowercased(),
+              scheme == "https" || (scheme == "http" && Self.loopback.contains(host))
+        else { return nil }
+        parts.scheme = scheme
+        parts.host = host
+        var path = parts.path
+        guard !path.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }) else { return nil }
+        while path.hasSuffix("/") { path.removeLast() }
+        if path.isEmpty { path = "/v1" }
+        // An explicitly pasted endpoint can be reused when switching protocols.
+        if let previous = CompatibleAPI.allCases.first(where: { path.hasSuffix($0.suffix) }) {
+            path.removeLast(previous.suffix.count)
+        }
+        parts.path = path + compatibleAPI.suffix
+        return parts.url
+    }
 }
 
 public typealias Object = [String: Any]
@@ -85,21 +154,28 @@ public enum Event {
 public struct Wire {
     public let profile: Profile
     public init(_ profile: Profile) { self.profile = profile }
+    // Only the codec changes. The original profile owns URL, model validation and credentials.
+    private var codec: Service {
+        profile.service == .openAICompatible && profile.compatibleAPI == .responses ? .openAIResponses : profile.service
+    }
+    public var usesChatCompletions: Bool { codec == .openAICompatible }
     public var rate: Double { profile.service == .openAI ? 24000 : 16000 }
 
     public func setup(instructions: String, functions: [Object]) -> Object {
-        Rust.json(["op": "setup", "profile": profile.fields, "instructions": instructions, "functions": functions]) ?? [:]
+        var fields = profile.fields
+        fields["service"] = codec.rawValue
+        return Rust.json(["op": "setup", "profile": fields, "instructions": instructions, "functions": functions]) ?? [:]
     }
 
     public func text(_ value: String) -> [Object] { turn(text: value) }
     public func audio(_ data: Data) -> [Object] { turn(audio: data) }
 
     public func frame(_ jpeg: Data) -> [Object] {
-        Rust.json(["op": "frame", "service": profile.service.rawValue, "frame": jpeg.base64EncodedString()]) ?? []
+        Rust.json(["op": "frame", "service": codec.rawValue, "frame": jpeg.base64EncodedString()]) ?? []
     }
 
     private func encode(text: String?, audio: Data?, frame: Data?, replies: [Object]?) -> [Object] {
-        var request: Object = ["op": "turn", "service": profile.service.rawValue]
+        var request: Object = ["op": "turn", "service": codec.rawValue]
         request["text"] = text
         request["audio"] = audio?.base64EncodedString()
         request["frame"] = frame?.base64EncodedString()
@@ -117,7 +193,7 @@ public struct Wire {
     }
 
     public func decode(_ packet: Object) -> [Event] {
-        guard let events: [Object] = Rust.json(["op": "decode", "service": profile.service.rawValue, "packet": packet]) else {
+        guard let events: [Object] = Rust.json(["op": "decode", "service": codec.rawValue, "packet": packet]) else {
             return [.failed()]
         }
         var result = [Event]()
@@ -147,8 +223,7 @@ public struct Wire {
         return result
     }
 
-    /// Compacts oldest embedded screenshots in Responses API input history only when exceeding safety limits,
-    /// leaving the prefix untouched during normal runs so automatic server-side KV caching hits 100%.
+    /// Omit oldest screenshots from Responses or Chat Completions histories when over budget.
     public static func compactResponsesInput(_ items: [Object], maxImages: Int = 40,
                                              maxImageBytes: Int = 24_000_000) -> [Object] {
         struct ImageRef { let itemIndex: Int; let key: String; let partIndex: Int; let bytes: Int }
@@ -157,8 +232,10 @@ public struct Wire {
         for (i, item) in items.enumerated() {
             for key in ["content", "output"] {
                 guard let parts = item[key] as? [Object] else { continue }
-                for (j, part) in parts.enumerated() where part["type"] as? String == "input_image" {
-                    let bytes = (part["image_url"] as? String)?.utf8.count ?? 0
+                for (j, part) in parts.enumerated() {
+                    guard let type = part["type"] as? String, type == "input_image" || type == "image_url" else { continue }
+                    let image = part["image_url"] as? String ?? (part["image_url"] as? Object)?["url"] as? String
+                    let bytes = image?.utf8.count ?? 0
                     refs.append(ImageRef(itemIndex: i, key: key, partIndex: j, bytes: bytes))
                     totalBytes += bytes
                 }
@@ -171,7 +248,8 @@ public struct Wire {
         for ref in refs {
             guard remainingCount > maxImages || remainingBytes > maxImageBytes else { break }
             if var parts = compacted[ref.itemIndex][ref.key] as? [Object], ref.partIndex < parts.count {
-                parts[ref.partIndex] = ["type": "input_text", "text": "[earlier screenshot omitted]"]
+                let isChat = parts[ref.partIndex]["type"] as? String == "image_url"
+                parts[ref.partIndex] = ["type": isChat ? "text" : "input_text", "text": "[earlier screenshot omitted]"]
                 compacted[ref.itemIndex][ref.key] = parts
                 remainingCount -= 1
                 remainingBytes -= ref.bytes

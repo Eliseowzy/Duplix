@@ -7,7 +7,8 @@ import DuplixCore
         didSet {
             guard oldValue != profile else { return }
             if oldValue.service != profile.service || oldValue.region != profile.region ||
-                oldValue.model != profile.model || oldValue.workspace != profile.workspace {
+                oldValue.model != profile.model || oldValue.workspace != profile.workspace ||
+                oldValue.baseURL != profile.baseURL || oldValue.compatibleAPI != profile.compatibleAPI {
                 secret = ""
             }
             if config { status = "" }
@@ -96,7 +97,7 @@ import DuplixCore
     private var lastInput = Date()
 
     init(connect: @escaping @MainActor (Profile, String?) throws -> Conversation = { profile, draft in
-             try Transport.connect(profile: profile, key: draft ?? Vault.secret(Vault.account(profile)))
+             try Transport.connect(profile: profile, key: draft ?? Vault.secret(for: profile))
          },
          hands: Hands? = nil, eyes: Eyes? = nil, consentStore: UserDefaults = .standard,
          permitted: @escaping () -> Bool = { AXIsProcessTrusted() && CGPreflightScreenCaptureAccess() }) {

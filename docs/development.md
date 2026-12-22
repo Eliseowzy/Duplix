@@ -69,15 +69,20 @@ Tests/Interaction/run.sh
 | --- | --- |
 | `gemini` | `GEMINI_API_KEY` 或 `GOOGLE_API_KEY` |
 | `qwen` | `DASHSCOPE_API_KEY` |
-| `openai` | `OPENAI_API_KEY` |
+| `openai`（Realtime） | `OPENAI_API_KEY` |
+| `openai-responses`（按轮请求） | `OPENAI_API_KEY` |
+| `openai-compatible`（两种协议） | `DUPLIX_COMPATIBLE_API_KEY`，本机可省略 |
 | `deepseek` | `DEEPSEEK_API_KEY` |
 
-[联调程序](../Tests/Live/Live.swift)优先读取 `DUPLIX_API_KEY`。测试多个服务时，请检查通用密钥是否仍在环境中，避免发往错误的服务。可用 `DUPLIX_MODEL` 指定模型，用 `DUPLIX_REGION`、`DUPLIX_WORKSPACE` 配置 Qwen，或用 `DUPLIX_EFFORT` 配置 DeepSeek。
+[联调程序](../Tests/Live/Live.swift)在兼容模式下只读取专用密钥，还需指定 `DUPLIX_BASE_URL` 和 `DUPLIX_MODEL`。其他模式优先读取 `DUPLIX_API_KEY`。测试多个服务时，请检查通用密钥是否仍在环境中，避免发往错误的服务。可用 `DUPLIX_MODEL` 指定模型，用 `DUPLIX_REGION`、`DUPLIX_WORKSPACE` 配置 Qwen，或用 `DUPLIX_EFFORT` 配置 DeepSeek。
 
-`--ping` 测试文字往返，`--tool-ping` 使用合成画面和模拟动作。两者都不读取或操作真实桌面。
+兼容模式通过 `DUPLIX_COMPATIBLE_API` 选择协议，可选 `chat`（默认）或 `responses`。`--ping` 测试文字往返，`--tool-ping` 使用合成画面和模拟动作。两者都不读取或操作真实桌面。
 
 ```sh
 DUPLIX_SERVICE=gemini Tests/Live/run.sh --ping
+DUPLIX_SERVICE=openai-responses Tests/Live/run.sh --tool-ping
+DUPLIX_SERVICE=openai-compatible DUPLIX_BASE_URL=http://127.0.0.1:1234/v1 DUPLIX_MODEL=your-model Tests/Live/run.sh --tool-ping
+DUPLIX_SERVICE=openai-compatible DUPLIX_COMPATIBLE_API=responses DUPLIX_BASE_URL=http://127.0.0.1:1234/v1 DUPLIX_MODEL=your-model Tests/Live/run.sh --tool-ping
 DUPLIX_SERVICE=deepseek Tests/Live/run.sh --tool-ping
 ```
 

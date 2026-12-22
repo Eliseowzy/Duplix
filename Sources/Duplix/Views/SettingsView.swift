@@ -56,7 +56,7 @@ struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     Text(model.profile.service.isRealtime
                          ? "全双工实时模型 · 同时听你说话、看屏幕、操作电脑"
-                         : "多模态视觉推理模型 · 看屏幕并操作电脑（仅文字输入）")
+                         : "按轮发送文字和截图 · 可操作电脑，不支持语音输入")
                         .font(.caption).foregroundStyle(.secondary)
                     VStack(spacing: 1) {
                         settingRow("模型服务") {
@@ -66,6 +66,14 @@ struct SettingsView: View {
                                 }.labelsHidden()
                             }.onChange(of: model.profile.service) { _, value in model.profile.model = value.model }
                         }
+                        if model.profile.service == .openAICompatible {
+                            settingRow("接口协议") {
+                                Picker("接口协议", selection: $model.profile.compatibleAPI) {
+                                    ForEach(CompatibleAPI.allCases, id: \.self) { Text($0.title).tag($0) }
+                                }.labelsHidden().pickerStyle(.segmented).controlSize(.small)
+                            }
+                            settingRow("接口地址") { TextField("https://example.com/v1", text: $model.profile.baseURL) }
+                        }
                         settingRow("模型 ID") { TextField("模型 ID", text: $model.profile.model) }
                         if model.profile.service == .qwen {
                             settingRow("地域") { regionMenu($model.profile.region) }
@@ -73,12 +81,16 @@ struct SettingsView: View {
                         } else if model.profile.service == .deepSeek {
                             settingRow("思考强度") { effortMenu($model.profile.effort) }
                         }
-                        settingRow("API Key") { SecureField("留空使用已保存的密钥", text: $model.secret) }
+                        settingRow("API Key") {
+                            SecureField(model.profile.permitsEmptyKey ? "本机可留空，优先使用已保存的密钥" : "留空使用已保存的密钥",
+                                        text: $model.secret)
+                        }
                     }.clipShape(RoundedRectangle(cornerRadius: 10))
                     if let issue = model.configurationIssue {
                         Label(issue, systemImage: "exclamationmark.circle").foregroundStyle(.orange)
-                    } else if let host = model.profile.endpoint?.host {
-                        Label(host, systemImage: "network").font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+                    } else if let endpoint = model.profile.endpoint, let host = endpoint.host {
+                        Label(model.profile.service == .openAICompatible ? endpoint.absoluteString : host, systemImage: "network")
+                            .font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
                     }
                 }
                 .textFieldStyle(.plain)

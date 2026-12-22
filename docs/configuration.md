@@ -18,9 +18,33 @@
 | Gemini Live | `gemini-4-live` | `generativelanguage.googleapis.com` | 初次启动默认选择 |
 | Qwen Omni Realtime | `qwen3.8-omni-flash-realtime` | `dashscope.aliyuncs.com` 或 `dashscope-intl.aliyuncs.com` | 北京或新加坡，可填业务空间 |
 | OpenAI Realtime | `gpt-realtime-2.1` | `api.openai.com` | 使用实时连接 |
+| OpenAI Responses | `gpt-5.4-mini` | `api.openai.com` | 按轮发送文字和截图，支持工具调用 |
+| OpenAI 兼容 | 手动填写 | 自定义接口地址 | 可选 Chat Completions 或 Responses API |
 | DeepSeek | `deepseek-flash` | `api.deepseek.com` | 默认 `low`，也可选 `high`、`max`，仅接受文字指令和图像 |
 
 Qwen 的业务空间留空时使用所选地域的共享端点。填写后主机变为 `<业务空间>.<地域>.maas.aliyuncs.com`。地域和密钥应匹配。模型 ID 应以字母或数字开头，后续可包含字母、数字、点、下划线和连字符，最多 120 个字符。
+
+## 使用非实时 OpenAI 模型
+
+在「模型服务」中选择「OpenAI Responses」，填写 OpenAI API Key，测试连接后保存。可以保留 [GPT-5.4 mini](https://developers.openai.com/api/docs/models/gpt-5.4-mini)，也可以填写支持 Responses API、图像输入和函数调用的其他模型 ID。两个 OpenAI 选项分别保存密钥，切换后需要重新确认桌面任务授权。
+
+Duplix 通过 `POST /v1/responses` 发起请求。每轮会带上任务上下文、之前的工具调用和结果，以及保留的截图。请求设置 `store: false`，由客户端维护本次任务的上下文。等待回复期间不会补发画面，也不接收语音指令。
+
+## 连接 OpenAI 兼容服务
+
+在「模型服务」中选择「OpenAI 兼容」，再从「接口协议」选择 Chat Completions 或 Responses API。旧配置默认使用 Chat Completions。填写服务商的接口地址和模型 ID，最后填写该服务的 API Key。模型 ID 可包含 `/` 和 `:`，例如 `org/vision:latest`。请选择同时支持图像输入和函数调用的模型。
+
+| 输入的地址 | Chat Completions 请求路径 | Responses API 请求路径 |
+| --- | --- | --- |
+| `https://example.com` | `/v1/chat/completions` | `/v1/responses` |
+| `https://example.com/gateway/v1` | `/gateway/v1/chat/completions` | `/gateway/v1/responses` |
+| `http://127.0.0.1:1234/v1/chat/completions` | `/v1/chat/completions` | `/v1/responses` |
+
+可以填写基础地址或完整接口地址。切换协议时，Duplix 自动替换路径末尾的 `/chat/completions` 或 `/responses`，保留模型 ID，清空输入框中的临时密钥。两种协议按实际地址分别保存密钥。首次切换后如需密钥，请重新填写。
+
+远程地址需使用 HTTPS。仅 `localhost`、`127.0.0.1` 和 `[::1]` 可用 HTTP，且在没有已存密钥时可留空 API Key。地址会保存在本机设置中，请勿在其中填写密钥、账号或查询参数。修改地址会清空临时密钥。测试前请核对面板显示的完整地址。
+
+兼容模式按完整接口地址区分桌面任务授权。更改协议、主机、端口或接口路径后，都需要重新确认。屏幕截图、操作结果和本次任务的历史消息会发往你指定的服务。
 
 ## 更换接收方
 

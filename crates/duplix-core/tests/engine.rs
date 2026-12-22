@@ -372,6 +372,60 @@ fn gemini_omits_thoughts_and_preserves_transcript_order() {
 }
 
 #[test]
+fn compatible_chat_rejects_unfinished_or_duplicate_calls() {
+    let service = Service::OpenAiCompatible;
+    let call = json!({"id":"one","type":"function","function":{"name":"wait","arguments":"{}"}});
+    let decode = |reason: &str, calls: Vec<Value>| {
+        service.decode(&json!({"choices":[
+        {"finish_reason":reason,"message":{"role":"assistant","content":null,"tool_calls":calls}}
+    ]}))
+    };
+    assert!(
+        matches!(decode("tool_calls", vec![call.clone()]).as_slice(),
+        [Event::Tools{calls}] if calls[0].name == "wait" && calls[0].id == "one")
+    );
+    for events in [
+        decode("length", vec![call.clone()]),
+        decode("content_filter", vec![call.clone()]),
+        decode("tool_calls", vec![]),
+        decode("tool_calls", vec![call.clone(), call]),
+        decode(
+            "tool_calls",
+            vec![json!({"id":"bad","type":"function","function":{"name":"wait","arguments":"{"}})],
+        ),
+    ] {
+        assert!(matches!(events.as_slice(), [Event::Failed { .. }]));
+    }
+}
+
+#[test]
+fn openai_responses_uses_stateless_http_and_stops_on_refusal() {
+    let profile = Profile {
+        service: Service::OpenAiResponses,
+        model: "custom-model".into(),
+        effort: "max".into(), // Previously selected for DeepSeek.
+        workspace: String::new(),
+        region: String::new(),
+    };
+    let body = profile.setup("operate", tools().unwrap());
+    assert_eq!(body["model"], "custom-model");
+    assert_eq!(body["store"], false);
+    assert!(body.get("reasoning").is_none());
+    assert!(body["tools"].as_array().unwrap().iter().all(|t| {
+        t["type"] == "function" && t["strict"] == false && t.get("behavior").is_none()
+    }));
+    let events = profile
+        .service
+        .decode(&json!({"status":"completed","output":[
+            {"type":"message","content":[{"type":"refusal","refusal":"declined"}]},
+            {"type":"function_call","call_id":"call_1","name":"wait","arguments":"{}"}
+        ]}));
+    assert!(
+        matches!(events.as_slice(), [Event::Failed {code: Some(code), ..}] if code == "content_filter")
+    );
+}
+
+#[test]
 fn output_order_and_last_image_only() {
     let replies: Vec<_> = ["1", "2"]
         .map(|id| Reply {
@@ -380,9 +434,13 @@ fn output_order_and_last_image_only() {
             result: "ok".into(),
         })
         .into();
-    let out = Service::DeepSeek.turn(None, None, Some("AA=="), Some(&replies));
-    assert_eq!(out[0]["output"], "ok");
-    assert_eq!(out[1]["output"][1]["detail"], "high");
+    for service in [Service::DeepSeek, Service::OpenAiResponses] {
+        let out = service.turn(None, None, Some("AA=="), Some(&replies));
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0]["output"], "ok");
+        assert_eq!(out[1]["call_id"], "2");
+        assert_eq!(out[1]["output"][1]["detail"], "high");
+    }
     let out = Service::Qwen.turn(None, Some(&[0; 3201]), Some("AA=="), Some(&replies));
     let kinds: Vec<_> = out.iter().map(|v| v["type"].as_str().unwrap()).collect();
     assert_eq!(

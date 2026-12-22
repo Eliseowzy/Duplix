@@ -4,6 +4,9 @@ import DuplixCore
 
 @Test func profileRejectsEndpointInjection() {
     #expect(Service.openAI.model == "gpt-realtime-2.1")
+    #expect(Service.openAIResponses.model == "gpt-5.4-mini")
+    #expect(Profile(service: .openAIResponses).endpoint?.absoluteString == "https://api.openai.com/v1/responses")
+    #expect(Profile(service: .openAIResponses, model: "x?redirect=host").endpoint == nil)
     #expect(Service.gemini.model == "gemini-4-live")
     let defaultProfile = Profile()
     #expect(defaultProfile.service == .gemini)
@@ -23,22 +26,109 @@ import DuplixCore
     #expect(profile.endpoint == nil)
 }
 
+@Test func compatibleEndpointsRequireExplicitDestination() throws {
+    var profile = Profile(service: .openAICompatible, model: "org/vision:latest")
+    #expect(profile.endpoint == nil)
+    for (base, expected) in [
+        ("https://API.example.com/", "https://api.example.com/v1/chat/completions"),
+        ("https://example.com/gateway/v1/", "https://example.com/gateway/v1/chat/completions"),
+        ("http://127.0.0.1:1234/v1/chat/completions", "http://127.0.0.1:1234/v1/chat/completions"),
+        ("http://[::1]:8080/v1", "http://[::1]:8080/v1/chat/completions"),
+        ("http://localhost:11434/v1", "http://localhost:11434/v1/chat/completions")
+    ] {
+        profile.baseURL = base
+        #expect(profile.endpoint?.absoluteString == expected)
+        #expect(profile.permitsEmptyKey == base.hasPrefix("http://"), "Unexpected key requirement for \(base)")
+        let saved = try JSONEncoder().encode(profile)
+        #expect(try JSONDecoder().decode(Profile.self, from: saved) == profile)
+    }
+    for base in ["http://remote.example", "http://localhost.evil.example", "file:///tmp/test",
+                 "https://user:key@example.com/v1", "https://example.com?key=x", "https://example.com/#secret",
+                 "https://example.com:70000", "https://example.com/../v1", "https://example.com\\@other.com",
+                 "https://example.com/\nfoo", "https://example.com/%2F"] {
+        profile.baseURL = base
+        #expect(profile.endpoint == nil)
+    }
+    profile.service = .openAIResponses
+    #expect(!profile.validModelID)
+}
+
+@Test func compatibleAPISwitchPreservesExistingProfilesAndGatewayPaths() throws {
+    let old = #"{"service":"OpenAI 兼容","model":"org/vision:latest","baseURL":"https://example.com/gateway/v1/chat/completions/"}"#
+    var profile = try JSONDecoder().decode(Profile.self, from: Data(old.utf8))
+    #expect(profile.compatibleAPI == .chat)
+    #expect(Wire(profile).usesChatCompletions)
+    for suffix in ["", "/chat/completions/", "/responses"] {
+        profile.baseURL = "https://example.com/gateway/v1" + suffix
+        profile.compatibleAPI = .responses
+        #expect(profile.endpoint?.absoluteString == "https://example.com/gateway/v1/responses")
+        #expect(!Wire(profile).usesChatCompletions)
+        let saved = try JSONEncoder().encode(profile)
+        #expect(try JSONDecoder().decode(Profile.self, from: saved) == profile)
+        profile.compatibleAPI = .chat
+        #expect(profile.endpoint?.absoluteString == "https://example.com/gateway/v1/chat/completions")
+    }
+    profile.compatibleAPI = .responses
+    profile.baseURL = "http://127.0.0.1:8080"
+    #expect(profile.permitsEmptyKey)
+    #expect(profile.endpoint?.absoluteString == "http://127.0.0.1:8080/v1/responses")
+    profile.baseURL = "http://remote.example/v1"
+    #expect(profile.endpoint == nil)
+    profile.service = .deepSeek
+    profile.model = Service.deepSeek.model
+    #expect(profile.endpoint?.host == "api.deepseek.com")
+    #expect(Wire(profile).setup(instructions: "test", functions: [])["reasoning"] != nil)
+}
+
+@Test func compatibleChatToolsAndImages() throws {
+    let wire = Wire(Profile(service: .openAICompatible, model: "demo/vision"))
+    let setup = wire.setup(instructions: "test", functions: ComputerAction.tools)
+    #expect((setup["messages"] as? [Object])?.first?["role"] as? String == "system")
+    let tool = try #require((setup["tools"] as? [Object])?.first)
+    #expect(tool["type"] as? String == "function")
+    #expect((tool["function"] as? Object)?["parameters"] != nil)
+    let shot = Data([255, 216, 255])
+    let first = wire.turn(text: "test", frame: shot)
+    let result = wire.results([(Call(id: "a", name: "wait", arguments: [:]), "ok")], frame: shot)
+    #expect(result.first?["tool_call_id"] as? String == "a")
+    #expect(result.last?["role"] as? String == "user")
+    let compacted = Wire.compactResponsesInput(first + result, maxImages: 1)
+    #expect((compacted.first?["content"] as? [Object])?.last?["type"] as? String == "text")
+    let image = try #require((compacted.last?["content"] as? [Object])?.last?["image_url"] as? Object)
+    #expect(image["url"] as? String == "data:image/jpeg;base64,/9j/")
+}
+
 @Test func providerFrames() throws {
     for service in Service.allCases {
         let profile = Profile(service: service)
         let wire = Wire(profile)
         let setup = wire.setup(instructions: "test", functions: [])
         #expect(JSONSerialization.isValidJSONObject(setup))
-        if service == .deepSeek {
+        if service == .openAICompatible {
             #expect(!service.isRealtime)
-            #expect(setup["model"] as? String == "deepseek-flash")
-            #expect((setup["reasoning"] as? Object)?["effort"] as? String == "low")
+            #expect(wire.frame(Data([1])).isEmpty)
+            #expect(wire.audio(Data([1])).isEmpty)
+            #expect(setup["messages"] != nil)
+            continue
+        }
+        if service == .deepSeek || service == .openAIResponses {
+            #expect(!service.isRealtime)
+            #expect(setup["model"] as? String == service.model)
+            if service == .deepSeek {
+                #expect((setup["reasoning"] as? Object)?["effort"] as? String == "low")
+            } else {
+                #expect(setup["reasoning"] == nil)
+                #expect(setup["store"] as? Bool == false)
+            }
             #expect(setup["tools"] == nil)
             #expect(wire.frame(Data([1])).isEmpty)
             #expect(wire.audio(Data(repeating: 1, count: 7200)).isEmpty)
             let turn = wire.turn(text: "hello", frame: Data([255, 216, 255]))
             #expect(JSONSerialization.isValidJSONObject(turn))
             #expect(turn.count == 1)
+            let parts = turn.first?["content"] as? [Object]
+            #expect(parts?.first?["text"] as? String == "hello")
+            #expect(parts?.last?["image_url"] as? String == "data:image/jpeg;base64,/9j/")
             continue
         }
         #expect(service.isRealtime)

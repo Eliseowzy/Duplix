@@ -80,11 +80,13 @@ enum Vault {
          kSecAttrAccount as String:account,
          kSecAttrSynchronizable as String:false]
     }
-    static func secret(_ account: String) throws -> String {
-        var q = query(account)
+    static func secret(for profile: Profile) throws -> String {
+        var q = query(try account(profile))
         q[kSecReturnData as String] = true
         var value: CFTypeRef?
-        guard SecItemCopyMatching(q as CFDictionary, &value) == errSecSuccess,
+        let status = SecItemCopyMatching(q as CFDictionary, &value)
+        if status == errSecItemNotFound && profile.permitsEmptyKey { return "" }
+        guard status == errSecSuccess,
               let data = value as? Data, let key = String(data:data, encoding:.utf8) else { throw Failure.key }
         return key
     }
@@ -194,7 +196,7 @@ final class Transport: Conversation {
         if profile.service.isRealtime {
             return try Transport(profile: profile, key: key)
         }
-        return try ResponsesTransport(profile: profile, key: key)
+        return try HTTPConversation(profile: profile, key: key)
     }
 
     init(profile: Profile, key: String) throws {
@@ -245,11 +247,9 @@ final class Transport: Conversation {
     }
 }
 
-/// Stateless HTTP Responses API transport (e.g. DeepSeek `deepseek-flash`).
-/// Accumulates full conversation history locally—including `reasoning` and `function_call`
-/// output items—so multi-turn tool loops preserve reasoning state and hit server prefix caching.
+/// Responses and Chat Completions both replay history locally over HTTP.
 @MainActor
-final class ResponsesTransport: Conversation {
+final class HTTPConversation: Conversation {
     let wire: Wire
     private let url: URL
     private let key: String
@@ -260,7 +260,8 @@ final class ResponsesTransport: Conversation {
     private var closed = false
 
     init(profile: Profile, key: String, configuration: URLSessionConfiguration? = nil) throws {
-        guard let url = profile.endpoint, !key.isEmpty, !key.contains(where: { $0.isWhitespace }) else {
+        guard let url = profile.endpoint, !profile.service.isRealtime,
+              (!key.isEmpty || profile.permitsEmptyKey), !key.contains(where: { $0.isWhitespace }) else {
             throw Failure.key
         }
         self.url = url
@@ -278,6 +279,10 @@ final class ResponsesTransport: Conversation {
         try Task.checkCancellation()
         guard !closed else { throw Failure.interrupted }
         baseRequest = wire.setup(instructions: prompt, functions: tools)
+        if wire.usesChatCompletions {
+            guard let initial = baseRequest.removeValue(forKey: "messages") as? [Object] else { throw Failure.protocolError }
+            history = initial
+        }
     }
 
     func send(_ events: [Object]) async throws {
@@ -291,11 +296,11 @@ final class ResponsesTransport: Conversation {
         guard !closed else { throw Failure.interrupted }
         history = Wire.compactResponsesInput(history)
         var body = baseRequest
-        body["input"] = history
+        body[wire.usesChatCompletions ? "messages" : "input"] = history
         let payload = try JSONSerialization.data(withJSONObject: body)
         var request = URLRequest(url: url, timeoutInterval: 120)
         request.httpMethod = "POST"
-        request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
+        if !key.isEmpty { request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization") }
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = payload
 
@@ -310,7 +315,12 @@ final class ResponsesTransport: Conversation {
 
         guard let object else { throw Failure.protocolError }
         let events = try validator.validate(wire.decode(object))
-        if let output = object["output"] as? [Object] {
+        if wire.usesChatCompletions {
+            guard let message = (object["choices"] as? [Object])?.first?["message"] as? Object else {
+                throw Failure.protocolError
+            }
+            history.append(message.filter { ["role", "content", "tool_calls", "reasoning_content"].contains($0.key) })
+        } else if let output = object["output"] as? [Object] {
             history.append(contentsOf: output)
         }
         return events

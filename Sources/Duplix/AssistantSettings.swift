@@ -3,8 +3,9 @@ import DuplixCore
 
 extension Profile {
     var recipient: String? {
-        guard let host = endpoint?.host else { return nil }
-        return "\(service.rawValue) · \(host)"
+        guard let endpoint, let host = endpoint.host else { return nil }
+        let destination = service == .openAICompatible ? endpoint.absoluteString : host
+        return "\(service.rawValue) · \(destination)"
     }
 }
 
@@ -16,6 +17,9 @@ extension Assistant {
     var draftKey: String { secret.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var configurationIssue: String? {
+        if profile.service == .openAICompatible && profile.compatibleEndpoint == nil {
+            return "请填写 HTTPS 接口地址，本机可用 HTTP。地址中请勿包含密钥或查询参数。"
+        }
         if !profile.validModelID { return "请填写有效的模型 ID" }
         if profile.service == .deepSeek && !profile.validEffort { return "请选择有效的思考强度" }
         if profile.endpoint == nil { return "请检查业务空间 ID 和地域" }
@@ -35,11 +39,11 @@ extension Assistant {
         if let issue = configurationIssue { status = issue; return }
         do {
             let account = try Vault.account(profile)
-            if !secret.isEmpty { try Vault.save(draftKey, for: account) } else { _ = try Vault.secret(account) }
+            if !secret.isEmpty { try Vault.save(draftKey, for: account) } else { _ = try Vault.secret(for: profile) }
             if !hasConsent { revokeConsent() }
             UserDefaults.standard.set(try JSONEncoder().encode(profile), forKey: "duplix.profile")
             secret = ""
-            status = "已保存设置，密钥已存入本机钥匙串"
+            status = "已保存模型设置"
             config = false
         } catch {
             status = secret.isEmpty ? "未能读取已保存的密钥，请填写 API Key" : "未能保存密钥，请检查本机钥匙串权限"

@@ -1,6 +1,7 @@
 // Live end-to-end verification against a configured model service. Not part of CI.
 // Usage:
 //   GEMINI_API_KEY=... Tests/Live/run.sh --ping
+//   DUPLIX_SERVICE=openai-responses OPENAI_API_KEY=... Tests/Live/run.sh --tool-ping
 //   DEEPSEEK_API_KEY=... Tests/Live/run.sh --ping
 //   DEEPSEEK_API_KEY=... Tests/Live/run.sh --tool-ping
 //   DEEPSEEK_API_KEY=... [DUPLIX_EFFORT=low|high|max] Tests/Live/run.sh "提取这条通知的活动名称和时间：星湾社区读书会将于周六下午三点开始。"
@@ -46,6 +47,8 @@ import DuplixCore
         case "gemini", "google": return .gemini
         case "qwen", "dashscope": return .qwen
         case "openai", "gpt": return .openAI
+        case "openai-responses": return .openAIResponses
+        case "openai-compatible": return .openAICompatible
         case "deepseek", "ds": return .deepSeek
         default: return nil
         }
@@ -55,7 +58,8 @@ import DuplixCore
         let candidates: [String] = switch service {
         case .gemini: ["DUPLIX_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"]
         case .qwen: ["DUPLIX_API_KEY", "DASHSCOPE_API_KEY"]
-        case .openAI: ["DUPLIX_API_KEY", "OPENAI_API_KEY"]
+        case .openAI, .openAIResponses: ["DUPLIX_API_KEY", "OPENAI_API_KEY"]
+        case .openAICompatible: ["DUPLIX_COMPATIBLE_API_KEY"]
         case .deepSeek: ["DUPLIX_API_KEY", "DEEPSEEK_API_KEY"]
         }
         return candidates.compactMap { env[$0]?.trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty }
@@ -64,9 +68,8 @@ import DuplixCore
     static func main() async {
         let env = ProcessInfo.processInfo.environment
         guard CommandLine.arguments.count == 2,
-              let service = resolveService(env["DUPLIX_SERVICE"], env: env),
-              let key = resolveKey(for: service, env: env) else {
-            print("usage: [DUPLIX_SERVICE=gemini|qwen|openai|deepseek] [DUPLIX_MODEL=...] [DUPLIX_EFFORT=low|high|max] [DUPLIX_TRACE_DIR=...] <API_KEY>=... live (--ping | --tool-ping | <goal>)")
+              let service = resolveService(env["DUPLIX_SERVICE"], env: env) else {
+            print("usage: [DUPLIX_SERVICE=gemini|qwen|openai|openai-responses|openai-compatible|deepseek] [DUPLIX_BASE_URL=...] [DUPLIX_MODEL=...] [DUPLIX_EFFORT=low|high|max] [DUPLIX_TRACE_DIR=...] <API_KEY>=... live (--ping | --tool-ping | <goal>)")
             exit(2)
         }
 
@@ -75,6 +78,20 @@ import DuplixCore
         if let region = env["DUPLIX_REGION"], !region.isEmpty { profile.region = region }
         if let workspace = env["DUPLIX_WORKSPACE"], !workspace.isEmpty { profile.workspace = workspace }
         if let effort = env["DUPLIX_EFFORT"], !effort.isEmpty { profile.effort = effort }
+        if service == .openAICompatible {
+            guard let api = CompatibleAPI(rawValue: env["DUPLIX_COMPATIBLE_API"] ?? "chat") else {
+                print("DUPLIX_COMPATIBLE_API 必须为 chat 或 responses")
+                exit(2)
+            }
+            profile.compatibleAPI = api
+            profile.baseURL = env["DUPLIX_BASE_URL"] ?? ""
+            print("API \(api.title)")
+        }
+        let key = resolveKey(for: service, env: env) ?? ""
+        guard profile.endpoint != nil, !key.isEmpty || profile.permitsEmptyKey else {
+            print("请检查模型 ID、服务地址和对应的 API Key。")
+            exit(2)
+        }
 
         let arg = CommandLine.arguments[1]
         let extra = profile.service == .deepSeek ? " · effort=\(profile.effort)" : ""

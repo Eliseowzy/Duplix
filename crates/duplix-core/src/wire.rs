@@ -13,6 +13,10 @@ pub enum Service {
     Qwen,
     #[serde(rename = "OpenAI Realtime")]
     OpenAi,
+    #[serde(rename = "OpenAI Responses")]
+    OpenAiResponses,
+    #[serde(rename = "OpenAI 兼容")]
+    OpenAiCompatible,
     #[serde(rename = "DeepSeek")]
     DeepSeek,
 }
@@ -29,10 +33,15 @@ pub struct Profile {
 impl Profile {
     pub fn valid_model(&self) -> bool {
         let m = self.model.as_bytes();
+        let allowed = if self.service == Service::OpenAiCompatible {
+            "_.-/:"
+        } else {
+            "_.-"
+        };
         m.len() <= 120
             && m.first().is_some_and(u8::is_ascii_alphanumeric)
             && m.iter()
-                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(b))
+                .all(|b| b.is_ascii_alphanumeric() || allowed.as_bytes().contains(b))
     }
     pub fn endpoint(&self) -> Option<String> {
         if !self.valid_model() {
@@ -54,6 +63,7 @@ impl Profile {
                 format!("wss://{host}/api-ws/v1/realtime?model={model}")
             }
             Service::OpenAi=>format!("wss://api.openai.com/v1/realtime?model={model}"),
+            Service::OpenAiResponses=>"https://api.openai.com/v1/responses".into(),
             Service::Gemini=>"wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent".into(),
             Service::DeepSeek if matches!(self.effort.as_str(),"low"|"high"|"max")=>"https://api.deepseek.com/responses".into(),
             _=>return None,
@@ -61,12 +71,29 @@ impl Profile {
     }
 
     pub fn setup(&self, instructions: &str, mut functions: Vec<V>) -> V {
+        if self.service == Service::OpenAiCompatible {
+            let mut body = json!({"model":self.model, "stream":false,
+                "messages":[{"role":"system","content":instructions}]});
+            if !functions.is_empty() {
+                body["tools"] = V::Array(
+                    functions
+                        .into_iter()
+                        .map(|f| json!({"type":"function","function":f}))
+                        .collect(),
+                );
+            }
+            return body;
+        }
         for f in &mut functions {
             if let Some(obj) = f.as_object_mut() {
                 if self.service == Service::Gemini {
                     obj.entry("behavior").or_insert(json!("BLOCKING"));
                 } else {
                     obj.entry("type").or_insert(json!("function"));
+                    if self.service == Service::OpenAiResponses {
+                        // Keep optional arguments such as press_enter optional.
+                        obj.entry("strict").or_insert(json!(false));
+                    }
                 }
             }
         }
@@ -82,8 +109,15 @@ impl Profile {
                 }
                 json!({"setup":body})
             }
-            Service::DeepSeek => {
-                let mut body = json!({"model":self.model,"instructions":instructions,"reasoning":{"effort":self.effort}});
+            Service::OpenAiResponses | Service::DeepSeek => {
+                let mut body = json!({"model":self.model,"instructions":instructions});
+                if self.service == Service::OpenAiResponses {
+                    // The client replays the complete output locally.
+                    body["store"] = json!(false);
+                    body["include"] = json!(["reasoning.encrypted_content"]);
+                } else {
+                    body["reasoning"] = json!({"effort":self.effort});
+                }
                 if !functions.is_empty() {
                     body["tools"] = V::Array(functions)
                 }
@@ -163,6 +197,10 @@ fn qwen_media(out: &mut Vec<V>, audio: Option<&[u8]>, frame: Option<&str>) {
 }
 
 impl Service {
+    fn uses_responses(self) -> bool {
+        matches!(self, Self::OpenAiResponses | Self::DeepSeek)
+    }
+
     /// A supplemental frame must never start another model response.
     pub fn frame(self, data: &str) -> Vec<V> {
         match self {
@@ -175,7 +213,7 @@ impl Service {
                 out
             }
             Self::OpenAi => vec![message(vec![image(data, false)], false)],
-            Self::DeepSeek => vec![],
+            Self::OpenAiResponses | Self::OpenAiCompatible | Self::DeepSeek => vec![],
         }
     }
 
@@ -189,6 +227,24 @@ impl Service {
     ) -> Vec<V> {
         let mut out = vec![];
         let calls = replies.unwrap_or_default();
+        if self == Self::OpenAiCompatible {
+            // Chat tool messages are text-only. Send one fresh image after all results.
+            for reply in calls {
+                out.push(json!({"role":"tool","tool_call_id":reply.id,"content":reply.result}));
+            }
+            if let Some(data) = frame {
+                let mut content = vec![];
+                if let Some(s) = text {
+                    content.push(json!({"type":"text","text":s}));
+                }
+                content.push(json!({"type":"image_url",
+                    "image_url":{"url":format!("data:image/jpeg;base64,{data}")}}));
+                out.push(json!({"role":"user","content":content}));
+            } else if let Some(s) = text {
+                out.push(json!({"role":"user","content":s}));
+            }
+            return out;
+        }
         if self == Self::Gemini {
             out.extend(gemini_context(
                 text,
@@ -209,7 +265,7 @@ impl Service {
             }
             return out;
         }
-        let http = self == Self::DeepSeek;
+        let http = self.uses_responses();
         let commit = json!({"type":"input_audio_buffer.commit"});
         let qwen_commit = self == Self::Qwen && (audio.is_some() || frame.is_some());
         if self == Self::Qwen {
@@ -295,19 +351,32 @@ fn objects(v: &V) -> Option<&Vec<V>> {
     v.as_array().filter(|a| a.iter().all(V::is_object))
 }
 
-fn tools(items: Vec<&V>, gemini: bool) -> Option<Event> {
+fn tools(items: Vec<&V>, service: Service) -> Option<Event> {
     if !(1..=8).contains(&items.len()) {
         return None;
     }
     let mut ids = HashSet::new();
     let mut calls = vec![];
     for item in items {
-        let id = item[if gemini { "id" } else { "call_id" }].as_str()?;
+        let id = item[if matches!(service, Service::Gemini | Service::OpenAiCompatible) {
+            "id"
+        } else {
+            "call_id"
+        }]
+        .as_str()?;
         if id.is_empty() || id.len() > 256 || !ids.insert(id) {
             return None;
         }
+        let item = if service == Service::OpenAiCompatible {
+            if item["type"] != "function" {
+                return None;
+            }
+            &item["function"]
+        } else {
+            item
+        };
         let name = item["name"].as_str()?;
-        let args: V = if gemini {
+        let args: V = if service == Service::Gemini {
             item["args"].clone()
         } else {
             let json = item["arguments"].as_str()?;
@@ -326,6 +395,43 @@ fn tools(items: Vec<&V>, gemini: bool) -> Option<Event> {
         });
     }
     Some(Event::Tools { calls })
+}
+
+fn chat_events(packet: &V) -> Option<Vec<Event>> {
+    let choice = objects(&packet["choices"])?.first()?;
+    let msg = &choice["message"];
+    if msg["role"] != "assistant" {
+        return None;
+    }
+    if !msg["refusal"].is_null() || choice["finish_reason"] == "content_filter" {
+        return Some(vec![Event::Failed {
+            code: Some("content_filter".into()),
+            message: None,
+        }]);
+    }
+    let mut out = vec![];
+    if let Some(text) = msg["content"].as_str().filter(|s| !s.trim().is_empty()) {
+        out.push(Event::Text { text: text.into() });
+    }
+    let calls = if msg["tool_calls"].is_null() {
+        &[][..]
+    } else {
+        objects(&msg["tool_calls"])?.as_slice()
+    };
+    match choice["finish_reason"].as_str()? {
+        "tool_calls" | "stop" if !calls.is_empty() => {
+            out.push(tools(calls.iter().collect(), Service::OpenAiCompatible)?);
+        }
+        "stop" if !out.is_empty() => out.push(Event::End),
+        "length" => {
+            return Some(vec![Event::Failed {
+                code: Some("incomplete".into()),
+                message: None,
+            }]);
+        }
+        _ => return None,
+    }
+    Some(out)
 }
 
 impl Service {
@@ -350,6 +456,9 @@ impl Service {
             }]);
         }
         let mut out = vec![];
+        if self == Self::OpenAiCompatible {
+            return chat_events(p);
+        }
         if self == Self::Gemini {
             if p.get("setupComplete").is_some() {
                 return Some(vec![Event::Ready]);
@@ -360,7 +469,7 @@ impl Service {
             if let Some(tool) = p.get("toolCall") {
                 return Some(vec![tools(
                     objects(&tool["functionCalls"])?.iter().collect(),
-                    true,
+                    self,
                 )?]);
             }
             let body = &p["serverContent"];
@@ -384,7 +493,7 @@ impl Service {
             if body["turnComplete"] == true {
                 out.push(Event::End)
             }
-        } else if self == Self::DeepSeek {
+        } else if self.uses_responses() {
             let status = p["status"].as_str()?;
             if status != "completed" {
                 return Some(vec![Event::Failed {
@@ -402,6 +511,12 @@ impl Service {
                 match item["type"].as_str() {
                     Some("message") => {
                         for part in objects(&item["content"]).into_iter().flatten() {
+                            if part["type"] == "refusal" {
+                                return Some(vec![Event::Failed {
+                                    code: Some("content_filter".into()),
+                                    message: None,
+                                }]);
+                            }
                             if matches!(part["type"].as_str(), Some("text" | "output_text"))
                                 && let Some(s) = part["text"].as_str().filter(|s| !s.is_empty())
                             {
@@ -416,7 +531,7 @@ impl Service {
             out.push(if calls.is_empty() {
                 Event::End
             } else {
-                tools(calls, false)?
+                tools(calls, self)?
             })
         } else {
             match p["type"].as_str() {
@@ -438,7 +553,7 @@ impl Service {
                     out.push(if calls.is_empty() {
                         Event::End
                     } else {
-                        tools(calls, false)?
+                        tools(calls, self)?
                     })
                 }
                 _ => {}

@@ -25,7 +25,7 @@ flowchart LR
 
 1. [应用入口](../Sources/Duplix/main.swift)启动 [Host](../Sources/Duplix/AppHost.swift)，绑定菜单栏、悬浮条、全局快捷键和输入监听。[Assistant](../Sources/Duplix/Assistant.swift) 管理授权、语音和任务生命周期。新任务开始前会等待上一次任务完成清理。
 2. [Screen](../Sources/Duplix/Screen.swift) 截取当前显示器并编码为 JPEG。Qwen 从最长边 1280 像素开始尝试，其他服务从 1600 开始，必要时缩小。[Accessibility](../Sources/Duplix/Accessibility.swift) 采集前台窗口及控件信息。针对特定 Chromium 浏览器和 Electron 应用，Duplix 会尝试临时启用 `AXEnhancedUserInterface` 或 `AXManualAccessibility`，在任务结束或异常退出后重启时尝试恢复。
-3. [Operator](../Sources/Duplix/Operator.swift) 把指令和观察结果交给 [Conversation](../Sources/Duplix/Transport.swift)。实时服务走 WebSocket，DeepSeek 使用按轮发送的 HTTP 请求。编码和事件解析见 [wire.rs](../crates/duplix-core/src/wire.rs)。
+3. [Operator](../Sources/Duplix/Operator.swift) 把指令和观察结果交给 [Conversation](../Sources/Duplix/Transport.swift)。实时服务走 WebSocket，OpenAI Responses、OpenAI 兼容和 DeepSeek 按轮发送 HTTP 请求。兼容接口地址由 Swift 的 URLComponents 校验，消息编码和事件解析见 [wire.rs](../crates/duplix-core/src/wire.rs)。
 4. 模型从[工具定义](../crates/duplix-core/src/tools.json)中选择动作。[Desktop](../Sources/Duplix/Desktop.swift) 执行前会检查目标，按编号输入时还会确认键盘焦点。执行后通过 `ActionReceipt` 返回结果与实际位置。遇到 `ask_user` 时跳过本批其余动作，带着用户答复和新画面继续。
 5. 开启历史后，[RunRecorder](../Sources/Duplix/History.swift) 会记录步骤与截图。写入、导出和清理由同一串行队列处理。任务结束后释放按键和鼠标，清理观察状态。
 

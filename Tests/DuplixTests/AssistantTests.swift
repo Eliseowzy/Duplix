@@ -341,6 +341,30 @@ private func tools(_ items: (String, Object)...) -> [Event] {
     #expect(assistant.configurationIssue != nil)
 }
 
+@Test @MainActor func compatibleDestinationBindsConsentAndCredentials() throws {
+    let profile = Profile(service: .openAICompatible, model: "org/vision:latest", baseURL: "https://example.com/team/v1")
+    let assistant = make(Live(profile: profile), profile: profile)
+    #expect(assistant.hasConsent)
+    assistant.secret = "temporary"
+    assistant.profile.compatibleAPI = .responses
+    #expect(assistant.secret.isEmpty)
+    #expect(!assistant.hasConsent)
+    #expect(try Vault.account(assistant.profile) != Vault.account(profile))
+    assistant.profile.compatibleAPI = .chat
+    #expect(assistant.hasConsent)
+    #expect(throws: Failure.self) { try Transport.connect(profile: profile, key: "") }
+    for base in ["https://example.com:8080/team/v1", "https://example.com/other/v1", "https://other.example/v1"] {
+        assistant.secret = "temporary"
+        assistant.profile.baseURL = base
+        #expect(assistant.secret.isEmpty)
+        #expect(!assistant.hasConsent)
+        #expect(try Vault.account(assistant.profile) != Vault.account(profile))
+    }
+    assistant.profile.baseURL = "http://localhost:8000/v1"
+    let local = try Transport.connect(profile: assistant.profile, key: "")
+    local.close()
+}
+
 @Test @MainActor func workspaceIsOptional() {
     let assistant = Assistant()
     assistant.profile = Profile(service: .qwen)
@@ -814,13 +838,24 @@ private final class MockHTTPProtocol: URLProtocol, @unchecked Sendable {
     override func stopLoading() {}
 }
 
-@Test @MainActor func deepSeekTaskRunsThroughResponsesTransportWithReasoningReplayAndRetry() async throws {
+@Test @MainActor func responsesTasksReplayReasoningAndRetry() async throws {
+    // The HTTP fixture has one shared handler, so exercise the services in sequence.
+    for profile in [Profile(service: .deepSeek), Profile(service: .openAIResponses),
+                    Profile(service: .openAICompatible, model: "org/vision:latest",
+                            baseURL: "https://example.com/gateway/v1", compatibleAPI: .responses)] {
+        try await runResponsesTask(profile)
+    }
+}
+
+@MainActor private func runResponsesTask(_ profile: Profile) async throws {
     let lock = NSLock()
     var requests = [Object]()
     var authHeaders = [String]()
     var attempt = 0
 
     MockHTTPProtocol.install { request, body in
+        #expect(request.httpMethod == "POST")
+        #expect(request.url == profile.endpoint)
         let parsed = try JSONSerialization.jsonObject(with: body) as? Object ?? [:]
         let current = lock.withLock { () -> Int in
             attempt += 1
@@ -834,7 +869,7 @@ private final class MockHTTPProtocol: URLProtocol, @unchecked Sendable {
                 "status": "completed",
                 "error": NSNull(),
                 "output": [
-                    ["type": "reasoning", "id": "rs_1", "summary": [["type": "summary_text", "text": "open chrome"]]] as Object,
+                    ["type": "reasoning", "id": "rs_1", "encrypted_content": "opaque", "summary": [["type": "summary_text", "text": "open chrome"]]] as Object,
                     ["type": "function_call", "call_id": "fc_1", "name": "open_app", "arguments": #"{"name":"Google Chrome"}"#] as Object
                 ]
             ]
@@ -857,13 +892,12 @@ private final class MockHTTPProtocol: URLProtocol, @unchecked Sendable {
     }
     defer { MockHTTPProtocol.reset() }
 
-    let profile = Profile(service: .deepSeek, effort: "low")
     let hands = FakeHands()
     let eyes = FakeEyes()
     let assistant = Assistant(connect: { profile, _ in
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [MockHTTPProtocol.self]
-        return try ResponsesTransport(profile: profile, key: "fake-ds-key", configuration: config)
+        return try HTTPConversation(profile: profile, key: "test-only", configuration: config)
     }, hands: hands, eyes: eyes, consentStore: testConsent(profile), permitted: { true })
     assistant.profile = profile
     assistant.historyEnabled = { false }
@@ -880,21 +914,30 @@ private final class MockHTTPProtocol: URLProtocol, @unchecked Sendable {
 
     let capturedRequests = lock.withLock { requests }
     let capturedAuth = lock.withLock { authHeaders }
-    #expect(capturedRequests.count == 3)
-    #expect(capturedAuth.allSatisfy { $0 == "Bearer fake-ds-key" })
-    #expect(capturedRequests[0]["model"] as? String == "deepseek-flash")
-    #expect((capturedRequests[0]["reasoning"] as? Object)?["effort"] as? String == "low")
+    try #require(capturedRequests.count == 3)
+    #expect(capturedAuth.allSatisfy { $0 == "Bearer test-only" })
+    #expect(capturedRequests[0]["model"] as? String == profile.model)
+    #expect(capturedRequests[0]["messages"] == nil)
+    let original = (capturedRequests[0]["input"] as? [Object])?.first
+    #expect((original?["content"] as? [Object])?.last?["type"] as? String == "input_image")
+    if profile.service == .deepSeek {
+        #expect((capturedRequests[0]["reasoning"] as? Object)?["effort"] as? String == "low")
+    } else {
+        #expect(capturedRequests.allSatisfy { $0["store"] as? Bool == false })
+        #expect(capturedRequests[0]["include"] as? [String] == ["reasoning.encrypted_content"])
+    }
     let secondInput = capturedRequests[2]["input"] as? [Object] ?? []
-    #expect(secondInput.contains { $0["type"] as? String == "reasoning" && $0["id"] as? String == "rs_1" })
+    #expect(secondInput.contains { $0["type"] as? String == "reasoning" && $0["id"] as? String == "rs_1" && $0["encrypted_content"] as? String == "opaque" })
     #expect(secondInput.contains { $0["type"] as? String == "function_call" && $0["call_id"] as? String == "fc_1" })
     let toolOut = secondInput.first { $0["type"] as? String == "function_call_output" }
     let outParts = toolOut?["output"] as? [Object]
     #expect(outParts?.contains { $0["type"] as? String == "input_image" } == true)
 }
 
-@Test @MainActor func deepSeekBlocksVoiceInputCleanly() {
-    let live = Live(profile: Profile(service: .deepSeek))
-    let assistant = make(live, profile: Profile(service: .deepSeek))
+@Test(arguments: [Service.deepSeek, .openAIResponses])
+@MainActor func responsesServicesBlockVoiceInputCleanly(service: Service) {
+    let live = Live(profile: Profile(service: service))
+    let assistant = make(live, profile: Profile(service: service))
     assistant.beginVoice(automatic: true)
     #expect(!assistant.recording)
     #expect(assistant.status.contains("不支持语音"))
@@ -1142,7 +1185,7 @@ private final class RejectedRequestProtocol: URLProtocol, @unchecked Sendable {
 @Test @MainActor func rawHTTPErrorBodyIsDiscardedBeforePresentation() async throws {
     let config = URLSessionConfiguration.ephemeral
     config.protocolClasses = [RejectedRequestProtocol.self]
-    let transport = try ResponsesTransport(profile: Profile(service: .deepSeek), key: "test-only", configuration: config)
+    let transport = try HTTPConversation(profile: Profile(service: .deepSeek), key: "test-only", configuration: config)
     defer { transport.close() }
     do {
         try await transport.testRoundTrip()
