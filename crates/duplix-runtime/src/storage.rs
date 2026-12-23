@@ -79,23 +79,30 @@ impl Run {
 }
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let db = Connection::open(path).map_err(io)?;
-        let format: i64 = db
+        let mut db = Connection::open(path).map_err(io)?;
+        db.execute_batch("PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;")
+            .map_err(io)?;
+        // Each task may create a private database. Initialize the schema and
+        // version atomically, without one durable sync per table.
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(io)?;
+        let format: i64 = tx
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .map_err(io)?;
         if !(0..=1).contains(&format) {
             return Err("unsupported storage version");
         }
-        db.execute_batch("PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;
- CREATE TABLE IF NOT EXISTS runs(owner TEXT NOT NULL,task TEXT NOT NULL,run TEXT NOT NULL,
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS runs(owner TEXT NOT NULL,task TEXT NOT NULL,run TEXT NOT NULL,
  version INTEGER NOT NULL,journal BLOB NOT NULL,snapshot BLOB,PRIMARY KEY(owner,task),UNIQUE(run));
  CREATE TABLE IF NOT EXISTS links(owner TEXT NOT NULL,task TEXT NOT NULL,command TEXT NOT NULL,
  issued INTEGER NOT NULL,expires INTEGER NOT NULL, PRIMARY KEY(owner,task), UNIQUE(owner,command));
  CREATE TABLE IF NOT EXISTS adoptions(run TEXT PRIMARY KEY,proposal TEXT NOT NULL,generation INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS governance(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL,body BLOB NOT NULL);").map_err(io)?;
         if format == 0 {
-            db.pragma_update(None, "user_version", 1).map_err(io)?;
+            tx.pragma_update(None, "user_version", 1).map_err(io)?;
         }
+        tx.commit().map_err(io)?;
         Ok(Self { db })
     }
     pub fn create(&mut self, owner: &str, initial: Initial, mode: Mode) -> Result<Run> {

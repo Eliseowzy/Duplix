@@ -1,0 +1,15 @@
+{
+  "repositories": ["team/one", "team/two", "team/missing"],
+  "since": 10,
+  "through": 20,
+  "records": {
+    "team/one": [
+      {"number": 3, "reviewer": "u", "requestedAt": 10, "title": "审阅文档变更"},
+      {"number": 4, "reviewer": "x", "requestedAt": 10, "title": "其他评审人"}
+    ],
+    "team/two": [
+      {"number": 5, "reviewer": "u", "requestedAt": 20, "title": "检查构建结果"},
+      {"number": 6, "reviewer": "u", "requestedAt": 21, "title": "超出时间范围"}
+    ]
+  }
+}

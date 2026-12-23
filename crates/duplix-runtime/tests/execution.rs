@@ -779,3 +779,42 @@ fn sqlite_write_failure_preserves_claim_and_blocks_start() {
         std::fs::remove_file(path).unwrap();
     }
 }
+
+#[test]
+fn unknown_storage_version_is_read_only_and_missing_ownership_is_not_inferred() {
+    let path = std::env::temp_dir().join(format!(
+        "duplix-schema-{}-{}.sqlite",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut db = Store::open(&path).unwrap();
+    db.retain(
+        "u",
+        initial(),
+        Mode::Full,
+        Retention {
+            command: "intent",
+            issued: 10,
+            expires: 15,
+        },
+    )
+    .unwrap();
+    drop(db);
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute("UPDATE runs SET run='different'", []).unwrap();
+    let mut db = Store::open(&path).unwrap();
+    assert!(db.inspect("u", "t").is_err());
+    assert!(db.lookup("u", "t", Some("intent"), 11).is_err());
+    assert!(db.recover("u", "t", "v1", Some(("intent", 11))).is_err());
+    drop(db);
+    raw.pragma_update(None, "user_version", 23).unwrap();
+    drop(raw);
+    let before = std::fs::read(&path).unwrap();
+    assert!(Store::open(&path).is_err());
+    assert!(Store::inspect_file(&path, "u", "t").is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    std::fs::remove_file(path).unwrap();
+}

@@ -107,3 +107,25 @@ unzip -l dist/Duplix-source.zip
 ```
 
 解压后在干净目录运行一次 `./scripts/lint.sh`，确认不依赖本地构建缓存或未提交文件。
+
+## 候选版 Mac 验收
+
+使用 [本地验收记录](../spec/acceptance.md) 对照 [实施说明](../spec/implementation.md)。从同一份 Git 导出构建、签名和测试。以下命令从仓库根目录执行，双端图形演练仅适用于 Apple Silicon 交互会话。
+
+```sh
+npm ci --prefix prototypes/even-g2 --ignore-scripts --no-fund --no-audit
+./scripts/lint.sh
+python3 Tests/Acceptance/static.py
+python3 Tests/Acceptance/handoff.py
+node Tests/Acceptance/memory.mjs
+node Tests/G2/demo.mjs
+DUPLIX_SIGNING_IDENTITY=- DUPLIX_ARCH=universal ./build.sh .build/isolated
+```
+
+将 85a4653 导出到另一个私有目录，在那里构建 debug Swift 和原生 Rust 静态库，再从候选根目录执行 `Tests/Load/run.sh 基线目录`。脚本分别链接同一驱动，运行三轮各 120 帧合成负载，最后测主线程计时和停止。不要在压测时同时编译。
+
+在菜单「本地评审查询」中打开 [示例](review-example.json)，输入 `u`。预期依次出现 team/one#3 与 team/two#5，并说明 team/missing 未覆盖。时间使用相同单位的整数，起止边界均包含。明确空数组表示已查询且无记录，缺失键表示信息不足。文件上限 2 MB，最多 16 个仓库，每仓库 1000 行。
+
+动作日志和执行记录都可用包内的 `Duplix --inspect-log 任务UUID 文件路径` 在本机只读核实。文件名为 `任务UUID_执行UUID.sqlite`。返回的 JSON 仅含执行标识、次数、风险标记及分项回执。参数错误退出 64，无法核实退出 1。禁止把无法核实解释成可以重发。
+
+0.4.0 回退包只用于新入口开放前的人工交还。冻结写入后，独立核实 [检查项](../scripts/check_handoff.py) 中的每个事实，用 `python3 scripts/check_handoff.py 记录.json` 检查当次记录。顶层字段为 `baseline`、`phase`、`evidence`，分别填 `85a4653`、`before_open` 和以检查项为键的布尔值对象。只有逐项确认才允许人工交还，仅受理新任务。脚本只检查记录完整性，无法证明提交者陈述为真，不启动程序或修改数据。已开放、撤销记录不兼容、存在未决影响或缺证时保留新存储并停止受影响的派发，使用只读核实或修复版本。

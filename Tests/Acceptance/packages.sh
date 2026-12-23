@@ -1,0 +1,45 @@
+#!/bin/bash
+# Local artifacts only. The two source trees must be clean git exports.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+out="$PWD/dist"
+mkdir -p "$out" .build
+work="$(mktemp -d "$PWD/.build/bundle.XXXXXX")"
+echo "validation directory $work"
+package() {
+    local app="$1" name="$2"
+    local zip="$out/$name.zip"
+    if [[ -e "$zip" ]]; then echo "Retaining existing $zip"; return 1; fi
+    ditto -c -k --keepParent "$app" "$zip"
+    ditto -x -k "$zip" "$work/$name"
+    local copy="$work/$name/Duplix.app"
+    codesign --verify --strict "$copy"
+    cmp "$copy/Contents/Resources/LICENSE" LICENSE
+    cmp "$app/Contents/MacOS/Duplix" "$copy/Contents/MacOS/Duplix"
+    lipo -verify_arch arm64 x86_64 "$copy/Contents/MacOS/Duplix"
+    echo "$name strict signature, arm64+x86_64, license, extraction PASS"
+    (cd "$out"; shasum -a 256 "$name.zip")
+}
+candidate="Duplix-embedded-$3-universal"
+package "$1" "$candidate"
+package "$2" "Duplix-baseline-85a4653-universal"
+bin="$work/$candidate/Duplix.app/Contents/MacOS/Duplix"
+for cpu in arm64 x86_64; do
+    /usr/bin/arch "-$cpu" "$bin" --runtime-self-test
+    echo "$cpu runtime PASS"
+done
+mkdir "$work/probe"
+"$4" --recovery-probe ask "$work/probe" && exit 1 || test "$?" = 73
+task=1434EFCB-32CC-4011-8910-D1229B275CBF
+run=ECDBB086-5B88-41F0-A72B-A5D39113DF8D
+journal="$work/probe/recovery/"$task"_"$run".sqlite"
+cp "$journal" "$work/before"
+"$bin" --inspect-log "$task" "$journal" >"$work/inspection.json"
+python3 - "$work/inspection.json" "$run" <<'PY'
+import json,sys
+assert json.load(open(sys.argv[1])) == {"run":sys.argv[2],"attempts":0,"unsafe":False,"details":[]}
+PY
+if "$bin" --inspect-log "$run" "$journal" >"$work/rejected"; then exit 1; else test "$?" = 1; fi
+test ! -s "$work/rejected"
+cmp "$journal" "$work/before"
+echo "PASS matching inspection, rejected wrong task, unchanged database"

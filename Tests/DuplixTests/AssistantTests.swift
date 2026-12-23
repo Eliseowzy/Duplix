@@ -1669,3 +1669,25 @@ private final class RejectedRequestProtocol: URLProtocol, @unchecked Sendable {
     #expect(hands.actions.count == 1)
     #expect(!assistant.requesting && !assistant.recording)
 }
+
+@Test @MainActor func reusedControlThreeRequiresNewTableObservationAndReview() {
+    let process = ProcessIdentity(pid: 1, startSec: 100, startUsec: 2)
+    let reused = ProcessIdentity(pid: 1, startSec: 101, startUsec: 2)
+    let frame = Shot(jpeg: Data([1]), frame: .zero)
+    let a = frame.withTable(UUID())
+    let b = frame.withTable(UUID())
+    let table = AccessibilityContext.ControlTable(generation: b.tableID!, observed: frame.capturedAt, owner: process)
+    let rows = [3: "new target"]
+    var effects = [String]()
+    func click(_ shot: Shot, _ front: ProcessIdentity, approved: String) {
+        guard table.matches(shot, foreground: front), let target = rows[3], target == approved else { return }
+        effects.append(target)
+    }
+    click(a, process, approved: "new target")
+    click(b, process, approved: "old target")
+    click(b, reused, approved: "new target")
+    click(frame, process, approved: "new target")
+    #expect(effects.isEmpty)
+    click(b, process, approved: "new target")
+    #expect(effects == ["new target"])
+}

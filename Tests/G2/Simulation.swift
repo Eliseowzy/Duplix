@@ -121,7 +121,7 @@ private struct PairedPanel: View {
         defaults.set(profile.recipient, forKey: Assistant.consentKey)
         let desktop = VirtualDesktop()
         let assistant = Assistant(connect: { _,_ in Model() }, hands: desktop, eyes: desktop,
-                                  consentStore: defaults, permitted: { true })
+                                  consentStore: defaults, loadSettings: false, permitted: { true })
         assistant.historyEnabled = { false }
         assistant.profile = profile
         let session = Companion(model: assistant)

@@ -111,6 +111,8 @@ fi
 export PATH="$PATH:$HOME/.cargo/bin"
 cargo fmt --check
 cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
+python3 Tests/Acceptance/static.py
+python3 Tests/Acceptance/handoff.py
 python3 scripts/replay.py
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
@@ -123,6 +125,7 @@ Tests/Interaction/run.sh --build-only
 Tests/Live/run.sh --build-only
 Tests/G2/run.sh --build-only
 node --test Tests/G2/paired.mjs Tests/G2/loopback.mjs
+node Tests/Acceptance/memory.mjs
 (cd prototypes/even-g2 && npm test)
 pass "standalone-probes-build"
 

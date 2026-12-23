@@ -889,10 +889,20 @@ enum FrontWindow {
     private(set) var tableID: UUID?
     private var process: ProcessIdentity?
     private var refreshID = UUID()
+    struct ControlTable {
+        let generation: UUID
+        let observed: ContinuousClock.Instant
+        let owner: ProcessIdentity
+        func matches(_ shot: Shot, foreground: ProcessIdentity?) -> Bool {
+            generation == shot.tableID && observed == shot.capturedAt && owner == foreground
+        }
+    }
+
     func matches(_ shot: Shot) -> Bool {
-        guard let process, tableID != nil, tableID == shot.tableID, observation == shot.capturedAt,
-              NSWorkspace.shared.frontmostApplication?.processIdentifier == process.pid else { return false }
-        return ProcessIdentity.of(process.pid) == process
+        guard let process, let observation, let tableID,
+              let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return false }
+        return ControlTable(generation: tableID, observed: observation, owner: process)
+            .matches(shot, foreground: ProcessIdentity.of(pid))
     }
     private(set) var latestSnapshot: PageSnapshot?
     private(set) var liveElements: [Int: LiveUIElement] = [:]

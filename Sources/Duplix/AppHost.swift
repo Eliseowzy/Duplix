@@ -5,7 +5,7 @@ import Combine
 import DuplixCore
 
 @MainActor final class Host: NSObject, NSApplicationDelegate {
-    let model = Assistant()
+    let model = Assistant(loadSettings: !CommandLine.arguments.contains("--panel-test"))
     let reviews = ReviewBoard()
     private var reviewWindow: NSWindow?
     private var reviewClose: AnyCancellable?

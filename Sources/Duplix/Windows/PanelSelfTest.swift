@@ -4,7 +4,12 @@ import DuplixCore
 extension Host {
     func runPanelSelfTest() {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
-            guard self.panel.isVisible, self.panel.frame.height == 58, self.panel.contentView?.frame.width ?? 0 >= 360 else { exit(2) }
+            guard self.panel.isVisible, self.panel.frame.height == 58, self.panel.contentView?.frame.width ?? 0 >= 360 else {
+                let frame = self.panel.frame
+                let message = "Panel setup failed (visible=\(self.panel.isVisible), width=\(frame.width), height=\(frame.height))\n"
+                FileHandle.standardError.write(Data(message.utf8))
+                exit(2)
+            }
             guard self.panel.contentView?.acceptsFirstMouse(for: nil) == true else { exit(12) }
             var panelDragged = false
             self.panel.beginDrag = { _ in panelDragged = true }

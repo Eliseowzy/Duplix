@@ -119,6 +119,7 @@ import DuplixCore
              try Transport.connect(profile: profile, key: draft ?? Vault.secret(for: profile))
          },
          hands: Hands? = nil, eyes: Eyes? = nil, consentStore: UserDefaults = .standard,
+         loadSettings: Bool = true,
          permitted: @escaping () -> Bool = { AXIsProcessTrusted() && CGPreflightScreenCaptureAccess() }) {
         self.connect = connect
         self.consentStore = consentStore
@@ -133,8 +134,8 @@ import DuplixCore
         }
         self.eyes = eyes ?? Screen(accessibility: sharedAccessibility)
         self.permitted = permitted
-        profile = Self.savedProfile()
-        if let ownedDesktop = desktop {
+        profile = loadSettings ? Self.savedProfile() : Profile()
+        if loadSettings && desktop != nil {
             do {
                 let source = try Source.read(.standard, store: .local)
                 let selected = UserDefaults.standard.object(forKey: "duplix.minutes.v1") as? Int ??
@@ -144,6 +145,8 @@ import DuplixCore
                     status = "已读取 0.4.0 设置，请重新核对密钥并保存，旧授权不会自动沿用"
                 }
             } catch { status = "无法核实原模型设置，请先修复配置" }
+        }
+        if let ownedDesktop = desktop {
             ownedDesktop.showPointer = { [weak self] in self?.showPointer?($0) }
             ownedDesktop.checkPointerValid = { [interruption] in interruption.isActiveActionValid() }
             ownedDesktop.yieldFocus = { [weak self] in self?.yieldFocus?() }
