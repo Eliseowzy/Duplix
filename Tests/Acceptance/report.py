@@ -1,0 +1,97 @@
+"""Check the recorded acceptance matrix against the completed local run."""
+import argparse
+import collections
+import json
+from pathlib import Path
+import re
+
+root = Path(__file__).resolve().parents[2]
+parser = argparse.ArgumentParser()
+parser.add_argument("log", type=Path)
+parser.add_argument("--require-complete", action="store_true", help="fail on pending numbered rows")
+parser.add_argument("--evidence", type=Path, help="also verify the supplemental evidence directory")
+args = parser.parse_args()
+doc = (root / "spec/acceptance.md").read_text()
+log = args.log.read_text()
+expected = set()
+for prefix, count, width in [
+    ("ARCH-", 5, 3), ("INV-", 20, 3), ("EVAL-", 11, 3), ("ADAPT-", 13, 3),
+    ("", 9, 2), ("E", 8, 2), ("A", 11, 2),
+    ("EXEC-S", 10, 2), ("EVAL-S", 5, 2), ("ADAPT-S", 6, 2), ("X", 20, 2)
+]:
+    expected.update(f"{prefix}{i:0{width}d}" for i in range(1, count + 1))
+matrix = {}
+for key, status, note in re.findall(r"^\| ([^|\n]+) \| (通过|证据不足|不适用|不通过) \| ([^|\n]+) \|$", doc, re.M):
+    for item in key.split("、"):
+        if item in matrix or (status == "不适用" and item not in {"09", "A08", "A09", "A11", "ADAPT-009"}):
+            raise SystemExit(f"Invalid status or duplicate {item}")
+        matrix[item] = {"status": status, "evidence": note}
+if set(matrix) != expected:
+    raise SystemExit(f"Missing or unexpected records {set(matrix) ^ expected}")
+for marker in ["ALL LINT AND CONTRACT CHECKS PASSED.", "Replay UTC", "Replay Asia/Shanghai",
+               "PASS before-open handoff", "PASS stale session", "PASS late recipient requests 1",
+               "PASS retry recipient requests 2", "G2 saturated stop", "clock_discontinuities_and_duplicate_time",
+               "second_authorized_client_must_reconcile_before_new_run", "recordingAndInterpretationKeepTheOldBatchStopped() passed"]:
+    if marker not in log:
+        raise SystemExit(f"Missing local result {marker}")
+# Count each suite once. Exclude the offline replays, subprocesses and doc tests.
+groups = re.split(r"^\s*Running (?:unittests |tests/)|^\s*Doc-tests ", log, flags=re.M)
+rust = 0
+for part in groups[1:]:
+    results = re.findall(r"^test result: ok\. (\d+) passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;", part, re.M)
+    if results:
+        rust += int(results[-1])
+swift = sum(map(int, re.findall(r"Test run with (\d+) tests in \d+ suites passed", log)))
+node = sum(map(int, re.findall(r"^ℹ pass (\d+)", log, re.M)))
+candidate = re.search(r"代码为 `([a-f0-9]{40})`", doc)[1]
+if (rust, swift, node) != (62, 136, 9) or log.count("ALL LINT AND CONTRACT CHECKS PASSED.") != 1:
+    raise SystemExit(f"Incomplete or unexpected frozen suite results {rust}, {swift}, {node}")
+checked = []
+if args.evidence:
+    evidence = args.evidence
+    checks = {
+        "bundles.log": [f"Duplix-embedded-{candidate[:7]}-universal strict signature",
+                        "Duplix-baseline-85a4653-universal strict signature",
+                        "arm64 runtime PASS", "x86_64 runtime PASS", "unchanged database"],
+        "demo.log": ["G2 submission", "changed target, zero virtual writes", "PASS paired Mac and G2"],
+        "increment.log": ["PASS archive change relink"],
+        "pressure.log": ["G2 full visible", "G2 full accepted", "G2 full clean", "ℹ pass 1", "ℹ fail 0"],
+        "bridge.log": ["PASS matching ABI borrow, reply and release counts"],
+        "rust-extra.log": ["saturated_close_fences_waiters_and_task ... ok",
+                           "checkpoint=journal-no-start last_revision=4 recipient=0", "local block through snapshot"],
+    }
+    for name, markers in checks.items():
+        body = (evidence / name).read_text()
+        for marker in markers:
+            if marker not in body:
+                raise SystemExit(f"Missing {name} result {marker}")
+        checked.append(name)
+    for stage in ["idle", "detail", "list", "local", "prompt", "selection", "stopped"]:
+        if not (evidence / "preview" / f"{stage}.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n"):
+            raise SystemExit(f"Invalid preview {stage}")
+    checked.append("preview")
+    load = (evidence / "load.log").read_text()
+    ratio = re.search(r"^peak ratio ([0-9.]+)$", load, re.M)
+    if not ratio or not 0 < float(ratio[1]) <= 1.20:
+        raise SystemExit("Invalid media peak ratio")
+    for mode in ["idle", "media", "journal", "full", "saturated"]:
+        for op in ["start", "voiceBlock", "stop", "cleanup", "mainTickDelay"]:
+            pattern = rf"^{mode} {op} ms \(n=30\) P50/P95/max ([0-9.]+)/([0-9.]+)/([0-9.]+)$"
+            samples = re.findall(pattern, load, re.M)
+            if len(samples) != 1:
+                raise SystemExit(f"Expected one load result {mode} {op}")
+            median, p95, maximum = map(float, samples[0])
+            if not 0 <= median <= p95 <= maximum < 50 or (op != "mainTickDelay" and p95 >= 10):
+                raise SystemExit(f"Failed threshold {mode} {op}")
+    checked.append("load.log")
+pending = [k for k, v in matrix.items() if v["status"] in {"证据不足", "不通过"}]
+print(json.dumps({
+    "candidate": candidate,
+    "scope": "macOS synthetic, not a release approval",
+    "supplemental_checks": checked,
+    "tests": {"rust": rust, "swift": swift, "node": node},
+    "counts": collections.Counter(v["status"] for v in matrix.values()),
+    "pending": pending, "items": matrix
+}, ensure_ascii=False, indent=2))
+if args.require_complete and pending:
+    raise SystemExit(1)

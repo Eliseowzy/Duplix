@@ -53,6 +53,8 @@ cmp LICENSE .build/check/Duplix.app/Contents/Resources/LICENSE
 .build/app/Duplix.app/Contents/MacOS/Duplix --panel-test
 ```
 
+默认自检要求面板成为应用的键盘窗口，失败时会打印应用激活状态并返回 21。附加 `--window-events` 仅将快捷键交给窗口自身，用于区分窗口响应和应用事件投递。后续可见性检查仍执行，锁屏时可能返回 5。此模式不代替默认自检。
+
 ### 真实键鼠交互
 
 [交互探针](../Tests/Interaction/Probe.swift)会在测试窗口中实际移动光标、点击和输入。只在可控桌面运行，先给终端授予辅助功能和屏幕录制权限。启动后等待结束，期间不要操作键鼠。
@@ -123,6 +125,8 @@ DUPLIX_SIGNING_IDENTITY=- DUPLIX_ARCH=universal ./build.sh .build/isolated
 ```
 
 将 85a4653 导出到另一个私有目录，在那里构建 debug Swift 和原生 Rust 静态库，再从候选根目录执行 `Tests/Load/run.sh 基线目录`。脚本分别链接同一驱动，运行三轮各 120 帧合成负载，最后测主线程计时和停止。不要在压测时同时编译。
+
+另外执行 `bash Tests/Load/bridge.sh 基线目录`。它在独立探针里编译两个版本的原始 Swift 源码，在调用实际 C 接口前后计数。再用 `node --test Tests/Load/pressure.mjs` 保持 16 个订阅者和一个不完整的请求，连续执行 30 个新任务的提交和停止。该测试使用上面检查生成的 `.build/g2-host`。
 
 在菜单「本地评审查询」中打开 [示例](review-example.json)，输入 `u`。预期依次出现 team/one#3 与 team/two#5，并说明 team/missing 未覆盖。时间使用相同单位的整数，起止边界均包含。明确空数组表示已查询且无记录，缺失键表示信息不足。文件上限 2 MB，最多 16 个仓库，每仓库 1000 行。
 
