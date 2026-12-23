@@ -458,3 +458,285 @@ fn final_reservation_has_one_winner() {
         [Effect::Cleanup]
     );
 }
+
+use duplix_runtime::storage::Retention;
+
+#[test]
+fn independent_receiver() {
+    let Some(path) = std::env::var_os("DUPLIX_RECEIVER") else {
+        return;
+    };
+    // Deliberately no deduplication in the recipient.
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(path)
+        .unwrap();
+    f.write_all(b"sent\n").unwrap();
+    f.sync_all().unwrap();
+}
+fn send_to_receiver(path: &std::path::Path) {
+    assert!(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "independent_receiver"])
+            .env("DUPLIX_RECEIVER", path)
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+#[test]
+fn checkpoint_worker() {
+    let Some(path) = std::env::var_os("DUPLIX_CHECKPOINT") else {
+        return;
+    };
+    let path = std::path::Path::new(&path);
+    let point = std::env::var("DUPLIX_POINT").unwrap();
+    let mut db = Store::open(path).unwrap();
+    let mode = if point.starts_with("journal") {
+        Mode::Journal
+    } else {
+        Mode::Full
+    };
+    let mut r = db
+        .retain(
+            "u",
+            initial(),
+            mode,
+            Retention {
+                command: "intent",
+                issued: 10,
+                expires: 100,
+            },
+        )
+        .unwrap();
+    for c in review() {
+        db.update(&mut r, |s| s.submit(c)).unwrap();
+    }
+    db.update(&mut r, |s| s.claim(4)).unwrap();
+    if point == "before" {
+        let _: Result<()> = db.update(&mut r, |s| {
+            s.dispatch(4)?;
+            std::process::exit(74);
+        });
+    }
+    for _ in 0..2 {
+        if db.update(&mut r, |s| s.dispatch(4)).is_ok() && point != "journal-no-start" {
+            send_to_receiver(&path.with_extension("received"))
+        }
+    }
+    std::process::exit(74)
+}
+#[test]
+fn process_checkpoints_and_external_receipts() {
+    for point in ["before", "after", "journal-after", "journal-no-start"] {
+        let path = std::env::temp_dir().join(format!(
+            "duplix-{}-{}-{}.sqlite",
+            std::process::id(),
+            point,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let target = path.with_extension("received");
+        let code = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "checkpoint_worker"])
+            .env("DUPLIX_CHECKPOINT", &path)
+            .env("DUPLIX_POINT", point)
+            .status()
+            .unwrap()
+            .code();
+        assert_eq!(code, Some(74));
+        let mut db = Store::open(&path).unwrap();
+        let old = db.lookup("u", "t", Some("intent"), 15).unwrap();
+        assert_eq!(old, db.lookup("u", "t", None, 16).unwrap());
+        assert!(db.lookup("v", "t", None, 16).is_err());
+        assert!(db.lookup("u", "t", Some("forged"), 16).is_err());
+        for t in [9, 100, 105] {
+            assert!(db.lookup("u", "t", None, t).is_err());
+            assert!(db.recover("u", "t", "v1", Some(("intent", t))).is_err());
+        }
+        assert!(db.resume("u", "t", "v1").is_err());
+        let recovered = db.recover("u", "t", "v1", Some(("intent", 30)));
+        if point.starts_with("journal") {
+            assert!(recovered.is_err());
+            assert!(old.unsafe_to_repeat());
+            let n = u32::from(target.exists());
+            let evidence = Impact {
+                known: n,
+                uncertain: 0,
+                remaining: 1 - n,
+            };
+            for _ in 0..2 {
+                db.settle_log("u", "t", "r", 4, evidence.clone(), 31)
+                    .unwrap()
+            }
+            assert_eq!(
+                db.lookup("u", "t", None, 32).unwrap().unsafe_to_repeat(),
+                n == 1
+            );
+            assert!(
+                db.settle_log(
+                    "u",
+                    "t",
+                    "r",
+                    4,
+                    Impact {
+                        known: 1 - n,
+                        uncertain: 0,
+                        remaining: n
+                    },
+                    33
+                )
+                .is_err()
+            );
+        } else {
+            let mut current = recovered.unwrap();
+            assert!(
+                db.update(&mut current, |s| s.submit(review().pop().unwrap()))
+                    .unwrap()
+                    .duplicate
+            );
+            let revision = if point == "before" {
+                assert_eq!(old.attempts[&4].status, Status::Claimed);
+                assert!(!target.exists());
+                for cmd in [
+                    command(4, Event::Recheck),
+                    command(5, Event::Reviewed { required: true }),
+                    command(6, Event::Decision { approved: true }),
+                ] {
+                    db.update(&mut current, |s| s.submit(cmd)).unwrap();
+                }
+                db.update(&mut current, |s| s.claim(7)).unwrap();
+                db.update(&mut current, |s| s.dispatch(7)).unwrap();
+                send_to_receiver(&target);
+                7
+            } else {
+                4
+            };
+            assert!(db.update(&mut current, |s| s.dispatch(revision)).is_err());
+            assert!(
+                db.update(&mut current, |s| s
+                    .submit(command(revision, Event::Recheck)))
+                    .is_err()
+            );
+            assert_eq!(std::fs::read(&target).unwrap(), b"sent\n");
+            let mut c = command(
+                revision,
+                Event::Result {
+                    status: Receipt::Reviewed,
+                    message: "externally confirmed".into(),
+                    impact: Some(Impact {
+                        known: 1,
+                        remaining: 0,
+                        uncertain: 0,
+                    }),
+                },
+            );
+            c.attempt = Some(revision);
+            db.update(&mut current, |s| s.submit(c)).unwrap();
+            assert_eq!(
+                current
+                    .shell()
+                    .journal()
+                    .attempts
+                    .values()
+                    .filter(|a| a.status == Status::Completed)
+                    .count(),
+                1
+            );
+            current.shell().verify().unwrap();
+        }
+        let count = std::fs::read_to_string(&target)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(count, usize::from(point != "journal-no-start"));
+        eprintln!("checkpoint={point} last_revision=4 recipient={count} owner=u replay=0");
+        drop(db);
+        if target.exists() {
+            std::fs::remove_file(target).unwrap();
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn barrier_order_and_late_settlement() {
+    let mut s = prepared();
+    s.claim(4).unwrap();
+    s.dispatch(4).unwrap();
+    s.block("voice".into()).unwrap();
+    let epoch = s.epoch();
+    s.block("voice".into()).unwrap();
+    assert_eq!(s.epoch(), epoch);
+    s.submit(command(4, Event::Cancel)).unwrap();
+    s.submit(command(5, Event::Cleaned)).unwrap();
+    let terminal = s.state().clone();
+    for _ in 0..2 {
+        s.settle_late(
+            4,
+            Impact {
+                known: 1,
+                uncertain: 0,
+                remaining: 0,
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(s.state(), &terminal);
+    assert!(s.journal().unsafe_to_repeat());
+    assert!(s.pending().is_empty());
+    s.verify().unwrap();
+}
+
+#[test]
+fn recovered_pending_reads_never_reissue_completed_parts() {
+    let mut db = Store::open(":memory:").unwrap();
+    let mut run = db.create("u", initial(), Mode::Full).unwrap();
+    for cmd in [
+        command(0, Event::Start),
+        command(
+            1,
+            Event::Reads {
+                queries: vec!["A".into(), "B".into()],
+            },
+        ),
+        command(
+            2,
+            Event::ReadResult {
+                id: 1,
+                value: Some("b".into()),
+            },
+        ),
+    ] {
+        db.update(&mut run, |s| s.submit(cmd)).unwrap();
+    }
+    db.update(&mut run, |s| s.block("voice".into())).unwrap();
+    let mut run = db.resume("u", "t", "v1").unwrap();
+    assert!(run.shell().pending().is_empty());
+    db.update(&mut run, |s| s.release("voice")).unwrap();
+    assert_eq!(
+        run.shell().pending(),
+        vec![Effect::Read {
+            id: 0,
+            query: "A".into()
+        }]
+    );
+    let c = command(3, Event::ReadResult { id: 0, value: None });
+    let result = db.update(&mut run, |s| s.submit(c.clone())).unwrap();
+    assert_eq!(
+        result.effects[0],
+        Effect::Joined {
+            results: vec![None, Some("b".into())]
+        }
+    );
+    assert!(
+        db.update(&mut run, |s| s.submit(c))
+            .unwrap()
+            .effects
+            .is_empty()
+    );
+}

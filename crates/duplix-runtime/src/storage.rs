@@ -1,7 +1,8 @@
 //! Transactional, opt-in execution storage. No screenshots, keys or audio.
 //! A full snapshot includes all accepted facts, deduplication and the outbox.
+use crate::adaptation::{Binding, Registry};
 use duplix_shell::{Journal, Result, Shell};
-use duplix_types::Initial;
+use duplix_types::{Impact, Initial};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::path::Path;
 
@@ -12,6 +13,13 @@ pub enum Mode {
     Full,
 }
 
+/// The authenticated subject comes from the local adapter. Neither the task
+/// nor the command ID is a capability. Times are seconds since the Unix epoch.
+pub struct Retention<'a> {
+    pub command: &'a str,
+    pub issued: i64,
+    pub expires: i64,
+}
 pub struct Store {
     db: Connection,
 }
@@ -49,6 +57,8 @@ impl Store {
         db.execute_batch("PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;
  CREATE TABLE IF NOT EXISTS runs(owner TEXT NOT NULL,task TEXT NOT NULL,run TEXT NOT NULL,
  version INTEGER NOT NULL,journal BLOB NOT NULL,snapshot BLOB,PRIMARY KEY(owner,task),UNIQUE(run));
+ CREATE TABLE IF NOT EXISTS links(owner TEXT NOT NULL,task TEXT NOT NULL,command TEXT NOT NULL,
+ issued INTEGER NOT NULL,expires INTEGER NOT NULL, PRIMARY KEY(owner,task), UNIQUE(owner,command));
  CREATE TABLE IF NOT EXISTS governance(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL,body BLOB NOT NULL);").map_err(io)?;
         Ok(Self { db })
     }
@@ -59,6 +69,61 @@ impl Store {
         if owner.is_empty() {
             return Err("missing owner");
         }
+        self.create_inner(owner, initial, mode, None, None)
+    }
+    pub fn retain(
+        &mut self,
+        owner: &str,
+        initial: Initial,
+        mode: Mode,
+        retention: Retention<'_>,
+    ) -> Result<Run> {
+        if mode == Mode::Memory
+            || owner.is_empty()
+            || retention.command.is_empty()
+            || retention.issued < 0
+            || retention.expires <= retention.issued
+        {
+            return Err("invalid retention");
+        }
+        self.create_inner(owner, initial, mode, Some(retention), None)
+    }
+    /// Revision zero and the adoption decision share a SQLite write lock.
+    /// A concurrent change invalidates the prepared binding instead of mixing versions.
+    pub fn create_bound(
+        &mut self,
+        owner: &str,
+        initial: Initial,
+        mode: Mode,
+        scopes: &[&str],
+        expected: &Binding,
+    ) -> Result<Run> {
+        if owner.is_empty() || initial.binding != expected.id || mode == Mode::Memory {
+            return Err("invalid adoption");
+        }
+        self.create_inner(owner, initial, mode, None, Some((scopes, expected)))
+    }
+    fn create_inner(
+        &mut self,
+        owner: &str,
+        initial: Initial,
+        mode: Mode,
+        retention: Option<Retention<'_>>,
+        adopt: Option<(&[&str], &Binding)>,
+    ) -> Result<Run> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(io)?;
+        if let Some((scopes, expected)) = adopt {
+            let bytes: Vec<u8> = tx
+                .query_row("SELECT body FROM governance WHERE id=1", [], |r| r.get(0))
+                .map_err(io)?;
+            let registry: Registry = serde_json::from_slice(&bytes).map_err(io)?;
+            if registry.resolve(scopes)? != expected {
+                return Err("binding changed");
+            }
+        }
         let shell = Shell::new(initial)?;
         let j = shell.journal();
         let snap = if mode == Mode::Full {
@@ -66,18 +131,25 @@ impl Store {
         } else {
             None
         };
-        self.db
-            .execute(
-                "INSERT INTO runs VALUES(?1,?2,?3,0,?4,?5)",
-                params![
-                    owner,
-                    j.task,
-                    j.run,
-                    serde_json::to_vec(j).map_err(io)?,
-                    snap
-                ],
+        if let Some(r) = retention {
+            tx.execute(
+                "INSERT INTO links VALUES(?1,?2,?3,?4,?5)",
+                params![owner, j.task, r.command, r.issued, r.expires],
             )
             .map_err(io)?;
+        }
+        tx.execute(
+            "INSERT INTO runs VALUES(?1,?2,?3,0,?4,?5)",
+            params![
+                owner,
+                j.task,
+                j.run,
+                serde_json::to_vec(j).map_err(io)?,
+                snap
+            ],
+        )
+        .map_err(io)?;
+        tx.commit().map_err(io)?;
         Ok(Run {
             shell,
             version: 0,
@@ -101,11 +173,86 @@ impl Store {
             .map_err(io)?;
         serde_json::from_slice(&raw).map_err(io)
     }
-    pub fn resume(&mut self, owner: &str, task: &str, binding: &str) -> Result<Run> {
+    /// Expired and missing associations both require manual reconciliation.
+    pub fn lookup(
+        &self,
+        owner: &str,
+        task: &str,
+        original: Option<&str>,
+        now: i64,
+    ) -> Result<Journal> {
+        let raw: Vec<u8> = self
+            .db
+            .query_row(
+                "SELECT journal FROM runs JOIN links USING(owner,task)
+          WHERE owner=?1 AND task=?2 AND (?3 IS NULL OR command=?3) AND issued<=?4 AND ?4<expires",
+                params![owner, task, original, now],
+                |r| r.get(0),
+            )
+            .map_err(|_| "cannot verify")?;
+        let j: Journal = serde_json::from_slice(&raw).map_err(io)?;
+        if j.task != task {
+            return Err("cannot verify");
+        }
+        Ok(j)
+    }
+    /// Reconciliation is deliberately separate from reopening a full Run.
+    pub fn settle_log(
+        &mut self,
+        owner: &str,
+        task: &str,
+        run: &str,
+        revision: u64,
+        impact: Impact,
+        now: i64,
+    ) -> Result<()> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(io)?;
+        let bytes:Vec<u8>=tx.query_row("SELECT journal FROM runs JOIN links USING(owner,task)
+            WHERE owner=?1 AND task=?2 AND run=?3 AND snapshot IS NULL AND issued<=?4 AND ?4<expires",
+            params![owner,task,run,now],|r|r.get(0)).map_err(io)?;
+        let mut j: Journal = serde_json::from_slice(&bytes).map_err(io)?;
+        if j.run != run || j.task != task {
+            return Err("identity mismatch");
+        }
+        j.settle(revision, impact)?;
+        tx.execute(
+            "UPDATE runs SET journal=?1,version=version+1 WHERE run=?2",
+            params![serde_json::to_vec(&j).map_err(io)?, run],
+        )
+        .map_err(io)?;
+        tx.commit().map_err(io)
+    }
+    pub fn resume(&mut self, owner: &str, task: &str, binding: &str) -> Result<Run> {
+        self.recover(owner, task, binding, None)
+    }
+    pub fn recover(
+        &mut self,
+        owner: &str,
+        task: &str,
+        binding: &str,
+        authorization: Option<(&str, i64)>,
+    ) -> Result<Run> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(io)?;
+        let link: Option<(String, i64, i64)> = tx
+            .query_row(
+                "SELECT command,issued,expires FROM links WHERE owner=?1 AND task=?2",
+                params![owner, task],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(io)?;
+        match (link, authorization) {
+            (None, None) => {}
+            (Some((command, issued, expires)), Some((id, now)))
+                if id == command && issued <= now && now < expires => {}
+            _ => return Err("recovery not authorized"),
+        }
         let (version,snapshot,journal):(i64,Vec<u8>,Vec<u8>)=tx.query_row(
             "SELECT version,snapshot,journal FROM runs WHERE owner=?1 AND task=?2 AND snapshot IS NOT NULL",
             params![owner,task],
@@ -162,8 +309,16 @@ impl Store {
         Ok(output)
     }
     pub fn erase(&mut self, owner: &str, task: &str) -> Result<()> {
-        if self
+        let tx = self
             .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(io)?;
+        tx.execute(
+            "DELETE FROM links WHERE owner=?1 AND task=?2",
+            params![owner, task],
+        )
+        .map_err(io)?;
+        if tx
             .execute(
                 "DELETE FROM runs WHERE owner=?1 AND task=?2",
                 params![owner, task],
@@ -173,7 +328,7 @@ impl Store {
         {
             return Err("unknown task");
         }
-        Ok(())
+        tx.commit().map_err(io)
     }
     pub(crate) fn governance(&mut self) -> Result<(i64, Vec<u8>)> {
         Ok(self

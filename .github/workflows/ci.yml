@@ -2,7 +2,7 @@ name: Duplix 检查
 
 "on":
   push:
-    branches: [main, codex/embedded-runtime]
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
