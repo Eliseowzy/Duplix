@@ -601,6 +601,7 @@ fn process_checkpoints_and_external_receipts() {
             );
             let revision = if point == "before" {
                 assert_eq!(old.attempts[&4].status, Status::Claimed);
+                assert!(db.update(&mut current, |s| s.dispatch(4)).is_err());
                 assert!(!target.exists());
                 for cmd in [
                     command(4, Event::Recheck),

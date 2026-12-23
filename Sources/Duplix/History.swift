@@ -56,11 +56,16 @@ struct RunStore: Sendable {
         let cutoff = now.addingTimeInterval(-7 * 86400)
         var runs = [DuplixRun]()
         for url in try files.contentsOfDirectory(at: root, includingPropertiesForKeys: [.creationDateKey]) {
+            if url.lastPathComponent.hasPrefix(".deleting-"),
+               UUID(uuidString: String(url.lastPathComponent.dropFirst(10))) != nil {
+                try files.removeItem(at: url)
+                continue
+            }
             guard let id = UUID(uuidString: url.lastPathComponent) else { continue }
             let run = try? decoder.decode(DuplixRun.self, from: Data(contentsOf: url.appending(path: "run.json")))
             let created = try url.resourceValues(forKeys: [.creationDateKey]).creationDate
             if (run?.started ?? created ?? now) < cutoff {
-                try files.removeItem(at: url)
+                try retire(url)
             } else if collect, let run, run.id == id {
                 runs.append(run)
             }
@@ -76,12 +81,18 @@ struct RunStore: Sendable {
         }
     }
 
+    private func retire(_ directory: URL) throws {
+        let retired = root.appending(path: ".deleting-" + UUID().uuidString)
+        try FileManager.default.moveItem(at: directory, to: retired)
+        try FileManager.default.removeItem(at: retired)
+    }
+
     func delete(_ runs: [DuplixRun]) async throws {
         try await background {
             for run in runs {
                 let dir = folder(run)
                 if FileManager.default.fileExists(atPath: dir.path) {
-                    try FileManager.default.removeItem(at: dir)
+                    try retire(dir)
                 }
             }
         }
@@ -201,6 +212,7 @@ private final class RunWriter: @unchecked Sendable {
 /// This store is separate from optional user history and its seven-day pruning.
 struct ActionLogs {
     static let local = ActionLogs(root: URL.applicationSupportDirectory.appending(path: "Duplix/ActionLogs-v1"))
+    static let recovery = ActionLogs(root: URL.applicationSupportDirectory.appending(path: "Duplix/Recovery-v1"))
     let root: URL
 
     private var tombstone: URL { root.deletingLastPathComponent().appending(path: "." + root.lastPathComponent + "-deleting") }
@@ -216,6 +228,23 @@ struct ActionLogs {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
         return root.appending(path: task.uuidString + "_" + run.uuidString + ".sqlite")
+    }
+
+    /// Completed and unprovable records cannot become fresh tasks.
+    @MainActor func resume(binding: String, now: Date = Date()) throws -> (UUID, UUID, EmbeddedRun) {
+        try finishErase()
+        let files = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: [.creationDateKey])
+        let candidates = try files.filter { $0.pathExtension == "sqlite" }.map {
+            ($0, try $0.resourceValues(forKeys: [.creationDateKey]).creationDate ?? .distantPast)
+        }.sorted { $0.1 > $1.1 }
+        for (url, created) in candidates where (0..<86400).contains(now.timeIntervalSince(created)) {
+            let ids = url.deletingPathExtension().lastPathComponent.split(separator: "_")
+            guard ids.count == 2, let task = UUID(uuidString: String(ids[0])), let run = UUID(uuidString: String(ids[1])),
+                  let restored = try? EmbeddedRun(recovering: url, task: task, run: run, binding: binding),
+                  restored.restored?.question != nil else { continue }
+            return (task, run, restored)
+        }
+        throw Failure.stalled("没有可安全接续的提问，请先核实原任务")
     }
 
     @MainActor func latest() throws -> String {

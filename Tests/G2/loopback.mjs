@@ -1,5 +1,6 @@
 import { test } from 'node:test'
 import { once } from 'node:events'
+import { request } from 'node:http'
 import { strict as assert } from 'node:assert'
 import { setTimeout as delay } from 'node:timers/promises'
 
@@ -35,17 +36,55 @@ test('authenticated event stream reattaches without restarting work', async (t) 
   assert.equal(waiting.task, running.task)
   assert.equal(waiting.question, true)
   assert.deepEqual(await view(), waiting)
-  const times = []
-  for (let i = 0; i < 30; i++) {
-    const state = await view()
-    if (i) {
-      assert.equal(await post({ ...submit, id: 'new-' + i, cursor: state.cursor, task: state.task }), 200)
+  // Hold an incomplete ordinary command and fill the entire subscription pool.
+  // Neither path may take the cancellation slot.
+  const ordinary = request(base + '/action?ticket=' + ticket, { method: 'POST', headers })
+  ordinary.on('error', () => {})
+  ordinary.write('{')
+  const streams = []
+  try {
+    for (let i = 0; i < 16; i++) {
+      const stream = await fetch(base + '/events?ticket=' + ticket, { signal: AbortSignal.timeout(4000) })
+      assert.equal(stream.status, 200)
+      streams.push(stream)
     }
-    const task = (await view()).task
+    assert.equal((await fetch(base + '/events?ticket=' + ticket)).status, 429)
+    const stop = { ...submit, id: 'priority', action: 'stop', value: '', task: waiting.task, run: waiting.run }
     const start = performance.now()
-    assert.equal(await post({ ...submit, id: 'stop-' + i, task, action: 'stop', value: '' }), 200)
+    assert.equal(await post(stop), 200)
+    const elapsed = performance.now() - start
+    assert.ok(elapsed < 1000)
+    t.diagnostic('G2 saturated stop ms ' + elapsed.toFixed(2))
+    assert.equal(await post(stop), 200)
+    assert.equal(await post({ ...stop, value: 'different' }), 409)
+  } finally {
+    ordinary.destroy()
+    await Promise.all(streams.map((stream) => stream.body.cancel()))
+  }
+  await delay(80)
+  const times = [], visible = [], cleaned = []
+  for (let i = 0; i < 30; i++) {
+    let state = await view()
+    for (let j = 0; state.stopping && j < 100; j++) { await delay(10); state = await view() }
+    const submitted = performance.now()
+    {
+      assert.equal(await post({ ...submit, id: 'new-' + i, cursor: state.cursor, task: state.task, run: state.run }), 200)
+    }
+    const { task, run } = await view()
+    visible.push(performance.now() - submitted)
+    const start = performance.now()
+    assert.equal(await post({ ...submit, id: 'stop-' + i, task, run, action: 'stop', value: '' }), 200)
     times.push(performance.now() - start)
-    assert.equal((await view()).title, '已停止')
+    const accepted = performance.now()
+    let final = await view()
+    for (let j = 0; final.stopping && j < 100; j++) { await delay(10); final = await view() }
+    assert.equal(final.title, '已停止')
+    cleaned.push(performance.now() - accepted)
+  }
+  for (const [label, data] of [['submit to snapshot', visible], ['accepted to clean', cleaned]]) {
+    data.sort((a, b) => a - b)
+    t.diagnostic('G2 ' + label + ' ms (n=30) P50/P95/max ' + [data[14], data[28], data[29]].map(n => n.toFixed(2)).join('/'))
+    assert.ok(data[29] < 1000)
   }
   times.sort((a, b) => a - b)
   t.diagnostic('G2 stop acceptance ms (n=30) P50/P95/max ' + [times[14], times[28], times[29]].map(n => n.toFixed(2)).join('/'))

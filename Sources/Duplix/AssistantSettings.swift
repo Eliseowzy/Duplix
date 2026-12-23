@@ -10,9 +10,32 @@ extension Profile {
 }
 
 extension Assistant {
+    struct Source {
+        let profile: Profile
+        let legacyMinutes: Int?
+
+        static func read(_ defaults: UserDefaults, store: ConfigurationStore) throws -> Source {
+            let view = try store.view()
+            if let active = view.current {
+                let profile = try active.profile
+                guard try Vault.account(profile) == active.credential_ref else { throw Failure.key }
+                return Source(profile: profile, legacyMinutes: nil)
+            }
+            guard view.generation == 0 else { throw Failure.protocolError }
+            guard defaults.object(forKey: "duplix.profile") != nil else {
+                return Source(profile: Profile(), legacyMinutes: nil)
+            }
+            guard let data = defaults.data(forKey: "duplix.profile") else { throw Failure.protocolError }
+            let profile = try JSONDecoder().decode(Profile.self, from: data)
+            let minutes = defaults.object(forKey: "duplix.minutes") as? Int ?? 10
+            guard profile.credentialID == nil, profile.validModelID, profile.endpoint != nil,
+                  [5, 10, 20].contains(minutes) else { throw Failure.protocolError }
+            return Source(profile: profile, legacyMinutes: minutes)
+        }
+    }
+
     static func savedProfile() -> Profile {
-        if let active = try? ConfigurationStore.local.view().current?.profile { return active }
-        return UserDefaults.standard.data(forKey: "duplix.profile").flatMap { try? JSONDecoder().decode(Profile.self, from: $0) } ?? Profile()
+        (try? Source.read(.standard, store: .local).profile) ?? Profile()
     }
 
     var draftKey: String { secret.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -56,13 +79,30 @@ extension Assistant {
         if let issue = configurationIssue { status = issue; return }
         do {
             let store = ConfigurationStore.local
+            let lease = try DesktopLease()
+            defer { withExtendedLifetime(lease) {} }
+            try store.collect(Vault.forget)
             let prior = try store.view()
             var candidate = profile
-            if !secret.isEmpty { candidate.credentialID = UUID() }
+            // A key referenced by a legacy account could have been overwritten
+            // by an older binary. Never copy or silently reuse that item.
+            let key: String
+            if !secret.isEmpty { key = draftKey }
+            else if candidate.credentialID != nil { key = try Vault.secret(for: profile) }
+            else if candidate.permitsEmptyKey { key = "" }
+            else { throw Failure.key }
+            let fresh = !secret.isEmpty || candidate.credentialID == nil
+            if fresh { candidate.credentialID = UUID() }
             let account = try Vault.account(candidate)
-            if !secret.isEmpty { try Vault.save(draftKey, for: account) }
-            _ = try Vault.secret(for: candidate)
-            let active = try store.activate(candidate, credential: account, base: prior.generation)
+            if fresh {
+                try store.stage(account)
+                if !key.isEmpty { try Vault.save(key, for: account) }
+            }
+            guard try Vault.secret(for: candidate) == key else { throw Failure.key }
+            try lease.validate()
+            let source = try? Source.read(.standard, store: store)
+            let active = try store.activate(candidate, credential: account, base: prior.generation,
+                                            importedMinutes: source?.profile == profile ? source?.legacyMinutes : nil)
             guard let selected = try active.current?.profile else { throw Failure.protocolError }
             profile = selected
             if !hasConsent { revokeConsent() }
@@ -77,6 +117,8 @@ extension Assistant {
     func rollback() {
         do {
             let store = ConfigurationStore.local
+            let lease = try DesktopLease()
+            defer { withExtendedLifetime(lease) {} }
             let view = try store.view()
             guard let previous = view.previous else { status = "没有可用的上一版配置"; return }
             let candidate = try previous.profile

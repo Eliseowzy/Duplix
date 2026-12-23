@@ -17,6 +17,19 @@ pub enum Request {
         initial: Initial,
         journal: Option<String>,
     },
+    Retain {
+        version: u32,
+        initial: Initial,
+        path: String,
+        full: bool,
+    },
+    Recover {
+        version: u32,
+        path: String,
+        task: String,
+        run: String,
+        binding: String,
+    },
     Inspect {
         version: u32,
         journal: String,
@@ -67,18 +80,29 @@ pub struct Reply {
     pub effects: Vec<Value>,
     pub duplicate: bool,
     pub unsafe_to_repeat: bool,
+    pub restored: Option<Value>,
 }
 
 /// Native settings UI only. The supplied profile must never contain a key.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Settings {
+    Stage {
+        credential: String,
+    },
+    Retire {
+        credential: String,
+    },
+    Collected {
+        credential: String,
+    },
     View,
     Activate {
         id: String,
         base: u64,
         profile: String,
         credential: String,
+        imported_minutes: Option<u32>,
     },
     Rollback {
         id: String,

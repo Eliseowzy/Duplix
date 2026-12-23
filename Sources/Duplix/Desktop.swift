@@ -59,6 +59,47 @@ extension TextInputTarget {
     }
 }
 
+/// A segment is one Unicode event pair or one Return. Posting to Quartz
+/// cannot prove that the target accepted input, so it remains uncertain.
+@MainActor final class TextPosting {
+    enum Segment: Equatable { case text([UniChar]), enter }
+    private(set) var known = 0
+    private(set) var uncertain = 0
+    let segments: [Segment]
+    var impact: [String: Int] {
+        ["known": known, "uncertain": uncertain, "remaining": segments.count - known - uncertain]
+    }
+
+    init(_ text: String, enter: Bool) {
+        var result = [Segment]()
+        for (i, line) in text.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
+            if i > 0 { result.append(.enter) }
+            var chunk = [UniChar]()
+            for character in line {
+                let units = Array(String(character).utf16)
+                if !chunk.isEmpty && chunk.count + units.count > 20 {
+                    result.append(.text(chunk))
+                    chunk = []
+                }
+                chunk += units
+            }
+            if !chunk.isEmpty { result.append(.text(chunk)) }
+        }
+        if enter { result.append(.enter) }
+        segments = result
+    }
+
+    func perform(validate: () throws -> Void, send: (Segment) async throws -> Bool) async throws {
+        guard known == 0, uncertain == 0 else { throw Failure.interrupted }
+        for segment in segments {
+            try Task.checkCancellation()
+            try validate()
+            uncertain += 1
+            if try await send(segment) { uncertain -= 1; known += 1 }
+        }
+    }
+}
+
 /// Real mouse and keyboard through CGEvent. Requires Accessibility permission.
 @MainActor final class Desktop: Hands {
     private static let unacceleratedDeltaX = CGEventField(rawValue: 170)!
@@ -77,6 +118,16 @@ extension TextInputTarget {
     let accessibility: AccessibilityContext?
     private let source: CGEventSource?
     private(set) var postedInput = false
+    var validateDispatch: (() throws -> Void)?
+    private var textPosting: TextPosting?
+    var partialImpact: [String: Int] {
+        if let posting = textPosting, posting.known + posting.uncertain > 0 { return posting.impact }
+        return ["known": 0, "uncertain": 1, "remaining": 0]
+    }
+    private func checkDispatch() throws {
+        try Task.checkCancellation()
+        try validateDispatch?()
+    }
     private var heldButtons: [(CGMouseButton, CGPoint)] = []
     private var heldKeys: [CGKeyCode] = []
     private var heldModifiers: [(CGEventFlags, CGKeyCode)] = []
@@ -179,7 +230,7 @@ extension TextInputTarget {
         if needed {
             setOverlayPassThrough?(true)
             try await Task.sleep(for: .milliseconds(25))
-            try Task.checkCancellation()
+            try checkDispatch()
         }
         defer {
             if needed { setOverlayPassThrough?(false) }
@@ -252,17 +303,18 @@ extension TextInputTarget {
     // The pointer animation and pass-through delay can outlive a control. Re-read the
     // live target before dispatch, including when an initially safe click needs review now.
     private func verifyTarget(_ action: ComputerAction, on shot: Shot, approval: ActionReview?) async throws {
-        try Task.checkCancellation()
+        try checkDispatch()
         guard try await review(action, on: shot) == approval else {
             throw DeferredAction(reason: "The target changed before dispatch. Check the current screen.")
         }
-        try Task.checkCancellation()
+        try checkDispatch()
     }
 
     func perform(_ action: ComputerAction, on shot: Shot, approval: ActionReview?) async throws -> ActionReceipt {
         postedInput = false
+        textPosting = nil
         guard AXIsProcessTrusted() else { throw Failure.permissions }
-        try Task.checkCancellation()
+        try checkDispatch()
         if let displayID = shot.displayID, action.scope == .mouseButton || action.scope == .pointer {
             guard Self.displayIsActive(displayID) else {
                 throw DeferredAction(reason: "The display changed after this frame. Check the next picture.")
@@ -288,7 +340,7 @@ extension TextInputTarget {
         case .move(let x, let y):
             let p = shot.point(x, y)
             let hit = await AccessibilityReader.describeElement(at: p)
-            try Task.checkCancellation()
+            try checkDispatch()
             try await mark(p, checkConflict: false)
             return try await withPassThrough(at: [p]) {
                 beginMouseOwnership()
@@ -310,12 +362,7 @@ extension TextInputTarget {
         case .type(let text, let enter):
             yieldFocus?()
             try await verifyTarget(action, on: shot, approval: approval)
-            try await type(text, recheckReturn: approval == nil ? shot : nil)
-            if enter {
-                try await Task.sleep(for: .milliseconds(40))
-                try guardSecureInput()
-                try await pressReturn(recheck: approval == nil ? shot : nil)
-            }
+            try await type(text, enter: enter, recheckReturn: approval == nil ? shot : nil)
             return ActionReceipt(enter ? "Typed the text and pressed Return." : "Typed the text.")
         case .typeElement(let id, let text, let enter):
             return try await performTypeElement(id: id, text: text, enter: enter, on: shot, approval: approval)
@@ -337,6 +384,7 @@ extension TextInputTarget {
                 beginMouseOwnership()
                 postMouseMove(to: target)
                 try await Task.sleep(for: .milliseconds(40))
+                try checkDispatch()
                 if checkPointerValid?() == false {
                     throw DeferredAction(reason: "The user moved the pointer before scrolling. Check the next picture.")
                 }
@@ -398,7 +446,7 @@ extension TextInputTarget {
     private func mark(_ p: CGPoint, checkConflict: Bool) async throws {
         showPointer?(p)
         try await Task.sleep(for: .milliseconds(250))
-        try Task.checkCancellation()
+        try checkDispatch()
         if checkConflict, checkPointerValid?() == false {
             throw DeferredAction(reason: "The user moved the pointer after this frame. Check the next picture before acting.")
         }
@@ -414,7 +462,7 @@ extension TextInputTarget {
         let (down, up, button): (CGEventType, CGEventType, CGMouseButton) =
             right ? (.rightMouseDown, .rightMouseUp, .right) : (.leftMouseDown, .leftMouseUp, .left)
         for n in 1...count {
-            try Task.checkCancellation()
+            try checkDispatch()
             let downEvent = CGEvent(mouseEventSource: source, mouseType: down, mouseCursorPosition: p, mouseButton: button)
             downEvent?.setIntegerValueField(.mouseEventClickState, value: Int64(n))
             heldButtons.append((button, p))
@@ -439,7 +487,7 @@ extension TextInputTarget {
         postMouse(CGEvent(mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: a, mouseButton: .left), to: a)
         for step in 1...12 {
             try await Task.sleep(for: .milliseconds(16))
-            try Task.checkCancellation()
+            try checkDispatch()
             let t = Double(step) / 12
             let p = CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t)
             if let idx = heldButtons.lastIndex(where: { $0.0 == .left }) { heldButtons[idx] = (.left, p) }
@@ -458,26 +506,29 @@ extension TextInputTarget {
         try await press(key)
     }
 
-    private func type(_ text: String, target: TextInputTarget? = nil, recheckReturn: Shot? = nil) async throws {
-        func validate() throws {
-            try Task.checkCancellation()
+    private func type(_ text: String, enter: Bool = false, target: TextInputTarget? = nil, recheckReturn: Shot? = nil) async throws {
+        let posting = TextPosting(text, enter: enter)
+        textPosting = posting
+        try await posting.perform(validate: {
+            try checkDispatch()
             try target?.requireFocus()
             try guardSecureInput()
-        }
-        for (index, line) in text.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
-            if index > 0 { try validate(); try await pressReturn(recheck: recheckReturn) }
-            var chunk = [UniChar]()
-            for character in line {
-                let units = Array(String(character).utf16)
-                if !chunk.isEmpty, chunk.count + units.count > 20 { try validate(); try await unicode(chunk); chunk = [] }
-                chunk += units
+        }, send: { segment in
+            switch segment {
+            case .text(let units): try await unicode(units)
+            case .enter:
+                try await Task.sleep(for: .milliseconds(40))
+                try checkDispatch()
+                try target?.requireFocus()
+                try guardSecureInput()
+                try await pressReturn(recheck: recheckReturn)
             }
-            if !chunk.isEmpty { try validate(); try await unicode(chunk) }
-        }
+            return false
+        })
     }
 
     private func unicode(_ units: [UniChar]) async throws {
-        try Task.checkCancellation()
+        try checkDispatch()
         for down in [true, false] {
             let event = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: down)
             event?.flags = []
@@ -503,14 +554,14 @@ extension TextInputTarget {
             .filter { combo.flags.contains($0.0) }
         var flags = CGEventFlags()
         for (flag, key) in modifiers {
-            try Task.checkCancellation()
+            try checkDispatch()
             flags.insert(flag)
             heldModifiers.append((flag, key))
             let event = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: true)
             event?.flags = flags
             post(event)
         }
-        try Task.checkCancellation()
+        try checkDispatch()
         heldKeys.append(code)
         let downEvent = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true)
         downEvent?.flags = flags
@@ -563,7 +614,7 @@ extension TextInputTarget {
     }
 
     private func resolveLiveElement(id: Int, on shot: Shot) throws -> ElementResolution {
-        guard accessibility?.observation == shot.capturedAt else {
+        guard accessibility?.matches(shot) == true else {
             throw DeferredAction(reason: "The observation changed. Inspect the new frame.")
         }
         guard let entry = accessibility?.lookup(id: id) else {
@@ -648,13 +699,7 @@ extension TextInputTarget {
             try await verifyTarget(action, on: shot, approval: approval)
         }
         try await entry.node.acquireFocus()
-        try await type(text, target: entry.node, recheckReturn: approval == nil ? shot : nil)
-        if enter {
-            try await Task.sleep(for: .milliseconds(40))
-            try entry.node.requireFocus()
-            try guardSecureInput()
-            try await pressReturn(recheck: approval == nil ? shot : nil)
-        }
+        try await type(text, enter: enter, target: entry.node, recheckReturn: approval == nil ? shot : nil)
         return ActionReceipt("Typed into #\(id) \(label)\(enter ? " and pressed Return" : "")\(coordTag).", point: norm.map { [$0.x, $0.y] })
     }
 
@@ -726,6 +771,7 @@ extension TextInputTarget {
         }
         let config = NSWorkspace.OpenConfiguration()
         config.activates = true
+        try checkDispatch()
         let app = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
         for _ in 0..<30 where !app.isActive {
             app.activate()
@@ -738,7 +784,10 @@ extension TextInputTarget {
 /// Serializes real desktop ownership across app copies and native probes.
 /// An older build need not understand the lock, so also check running bundle IDs.
 final class DesktopLease {
-    private let descriptor: Int32
+    let generation = UUID()
+    private var descriptor: Int32
+    private let file: URL
+    private let peers: () throws -> Void
 
     static func checkPeers() throws {
         let peers = NSRunningApplication.runningApplications(withBundleIdentifier: "app.duplix.mac")
@@ -747,8 +796,11 @@ final class DesktopLease {
         }
     }
 
-    init(directory: URL = URL.applicationSupportDirectory.appending(path: "Duplix")) throws {
-        try Self.checkPeers()
+    init(directory: URL = URL.applicationSupportDirectory.appending(path: "Duplix"),
+         peers: @escaping () throws -> Void = DesktopLease.checkPeers) throws {
+        self.peers = peers
+        file = directory.appending(path: "desktop.lock")
+        try peers()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
         let fd = open(directory.appending(path: "desktop.lock").path,
@@ -761,5 +813,15 @@ final class DesktopLease {
         descriptor = fd
     }
 
-    deinit { close(descriptor) }
+    func validate() throws {
+        guard descriptor >= 0 else { throw Failure.interrupted }
+        var lease = stat(), path = stat()
+        guard fstat(descriptor, &lease) == 0, lstat(file.path, &path) == 0,
+              lease.st_dev == path.st_dev, lease.st_ino == path.st_ino else { throw Failure.interrupted }
+        try peers()
+    }
+    func release() {
+        if descriptor >= 0 { close(descriptor); descriptor = -1 }
+    }
+    deinit { release() }
 }

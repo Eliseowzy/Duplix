@@ -13,11 +13,13 @@ import DuplixCore
     func context() -> String
     /// Deep on-demand Accessibility inspection (optionally filtered by keyword).
     func inspect(query: String?, on shot: Shot) async -> String
+    var tableID: UUID? { get }
     /// Releases any temporary Accessibility state (such as `AXManualAccessibility`) when a task stops.
     func cleanup()
 }
 
 extension Eyes {
+    var tableID: UUID? { nil }
     func capture(includeAccessibility: Bool) async throws -> Shot {
         try await capture()
     }
@@ -34,6 +36,7 @@ extension Eyes {
     /// Qwen Omni Realtime caps images at 256 KB base64 (~180 KB raw JPEG). Other services accept larger, sharper frames.
     var maxBytes = 180_000
     let accessibility: AccessibilityContext
+    var tableID: UUID? { accessibility.tableID }
 
     init(accessibility: AccessibilityContext? = nil) {
         self.accessibility = accessibility ?? AccessibilityContext()
@@ -104,7 +107,8 @@ extension Eyes {
             let snapshot = includeAccessibility ? await accessibility.refresh(displayFrame: displayFrame, capturedAt: capturedAt) : nil
             try Task.checkCancellation()
             return Shot(jpeg: encoded.jpeg, frame: displayFrame, displayID: display.displayID,
-                        capturedAt: capturedAt, fingerprint: encoded.fingerprint, uiState: snapshot?.stateSignature)
+                        capturedAt: capturedAt, fingerprint: encoded.fingerprint, uiState: snapshot?.stateSignature,
+                        tableID: accessibility.tableID)
         }
         throw Failure.connection
     }

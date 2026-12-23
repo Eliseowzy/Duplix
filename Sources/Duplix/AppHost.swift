@@ -6,6 +6,26 @@ import DuplixCore
 
 @MainActor final class Host: NSObject, NSApplicationDelegate {
     let model = Assistant()
+    let reviews = ReviewBoard()
+    private var reviewWindow: NSWindow?
+    private var reviewClose: AnyCancellable?
+
+    @objc private func openReviews() {
+        if reviewWindow == nil {
+            let window = NSWindow(contentViewController: NSHostingController(rootView: ReviewWindow(model: reviews)))
+            window.title = "Duplix · 待评审"
+            window.isReleasedWhenClosed = false
+            window.center()
+            reviewWindow = window
+            reviewClose = NotificationCenter.default.publisher(for: NSWindow.willCloseNotification, object: window)
+                .sink { [weak self] _ in
+                    self?.reviews.close()
+                    self?.reviewWindow = nil
+                }
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        reviewWindow?.makeKeyAndOrderFront(nil)
+    }
     let panel = CommandPanel(contentRect: NSRect(x: 0, y: 0, width: 396, height: 58),
                              styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
     lazy var overlays = OverlayController(panel: panel, model: model)
@@ -25,6 +45,7 @@ import DuplixCore
         toggle.keyEquivalentModifierMask = [.control, .option]
         menu.addItem(toggle)
         menu.addItem(withTitle: "模型设置…", action: #selector(openSettings), keyEquivalent: ",")
+        menu.addItem(withTitle: "本地评审查询…", action: #selector(openReviews), keyEquivalent: "")
         menu.addItem(withTitle: "运行历史…", action: #selector(openHistoryAction), keyEquivalent: "")
         menu.addItem(.separator())
         menu.addItem(withTitle: "退出 Duplix", action: #selector(quitAction), keyEquivalent: "q")
@@ -204,6 +225,7 @@ import DuplixCore
     func applicationDidFinishLaunching(_ notification: Notification) {
         let isPanelTest = CommandLine.arguments.contains("--panel-test")
         if !isPanelTest, let lease = try? DesktopLease() {
+            try? ManualAccessibilityController.shared.attach(lease)
             withExtendedLifetime(lease) { ManualAccessibilityController.shared.restoreAfterCrash() }
         }
         if isPanelTest {
@@ -282,6 +304,7 @@ import DuplixCore
     }
 
     @objc func reset() {
+        reviewWindow?.close()
         model.clear()
         overlays.show(nil)
         historyWindow?.close()
@@ -290,11 +313,15 @@ import DuplixCore
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        reviews.close()
         teardownGlobalHotKey()
         inputMonitor.stop()
         model.interrupt()
         RunStore.flush()
-        ManualAccessibilityController.shared.restoreAll()
+        if let lease = try? DesktopLease() {
+            try? ManualAccessibilityController.shared.attach(lease)
+            withExtendedLifetime(lease) { ManualAccessibilityController.shared.restoreAll() }
+        }
         overlays.pointer(nil)
     }
 

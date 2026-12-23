@@ -3,16 +3,91 @@
 use duplix_protocol::{HostCommand, Request, VERSION};
 use duplix_runtime::host::Host;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
+    hash::{BuildHasher, RandomState},
     sync::{
         Arc, LazyLock, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
-type Slot = Arc<Mutex<Option<Host>>>;
-static HOSTS: LazyLock<Mutex<BTreeMap<u64, Slot>>> = LazyLock::new(Default::default);
-static NEXT: AtomicU64 = AtomicU64::new(1);
+const MAX_WAITERS: usize = 16;
+const MAX_HOSTS: usize = 128;
+struct Slot {
+    task: String,
+    host: Mutex<Option<Host>>,
+    queued: AtomicUsize,
+    stopping: AtomicUsize,
+    closing: AtomicBool,
+}
+struct Count<'a>(&'a AtomicUsize);
+impl Drop for Count<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+impl Slot {
+    fn send(&self, handle: u64, command: HostCommand) -> Option<Vec<u8>> {
+        let urgent = matches!(&command, HostCommand::Revoke | HostCommand::Block { .. })
+            || matches!(&command,HostCommand::Fact{event,..} if event["kind"]=="cancel");
+        let cleanup = matches!(&command,HostCommand::Fact{event,..} if event["kind"]=="result" || event["kind"]=="cleaned");
+        let counter = if urgent { &self.stopping } else { &self.queued };
+        let pending = counter.fetch_add(1, Ordering::AcqRel);
+        let _count = Count(counter);
+        if self.closing.load(Ordering::Acquire) || (!urgent && !cleanup && pending >= MAX_WAITERS) {
+            return None;
+        }
+        let mut slot = self.host.lock().ok()?;
+        if self.closing.load(Ordering::Acquire)
+            || (!urgent && !cleanup && self.stopping.load(Ordering::Acquire) != 0)
+        {
+            return None;
+        }
+        let reply = slot.as_mut()?.command(handle, command).ok()?;
+        serde_json::to_vec(&reply).ok()
+    }
+}
+static HOSTS: LazyLock<Mutex<BTreeMap<u64, Arc<Slot>>>> = LazyLock::new(Default::default);
+static TASKS: LazyLock<Mutex<BTreeSet<String>>> = LazyLock::new(Default::default);
+// Handle values never restart at 1 in a new process. These are generation
+// identifiers within the trusted native boundary, never bearer credentials.
+static NEXT: LazyLock<AtomicU64> =
+    LazyLock::new(|| AtomicU64::new((RandomState::new().hash_one("duplix") >> 2) + 1));
+fn register(
+    task: String,
+    restored: bool,
+    create: impl FnOnce() -> Option<Host>,
+) -> Option<Vec<u8>> {
+    {
+        let mut tasks = TASKS.lock().ok()?;
+        if tasks.len() >= MAX_HOSTS || !tasks.insert(task.clone()) {
+            return None;
+        }
+    }
+    let result = (|| {
+        let host = create()?;
+        let handle = NEXT
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .ok()?;
+        let reply = host.open_reply(handle, restored).ok()?;
+        let bytes = serde_json::to_vec(&reply).ok()?;
+        HOSTS.lock().ok()?.insert(
+            handle,
+            Arc::new(Slot {
+                task: task.clone(),
+                host: Mutex::new(Some(host)),
+                queued: AtomicUsize::new(0),
+                stopping: AtomicUsize::new(0),
+                closing: AtomicBool::new(false),
+            }),
+        );
+        Some(bytes)
+    })();
+    if result.is_none() {
+        TASKS.lock().ok()?.remove(&task);
+    }
+    result
+}
 pub fn request(input: Request) -> Option<Vec<u8>> {
     match input {
         Request::Settings {
@@ -27,29 +102,44 @@ pub fn request(input: Request) -> Option<Vec<u8>> {
             version: VERSION,
             initial,
             journal,
-        } => {
-            let mut host = match journal {
+        } => register(initial.task.clone(), false, || {
+            match journal {
                 Some(path) => Host::logged(initial, &path),
                 None => Host::new(initial),
             }
-            .ok()?;
-            let handle = NEXT
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-                .ok()?;
-            let reply = host.command(handle, HostCommand::View).ok()?;
-            HOSTS
-                .lock()
-                .ok()?
-                .insert(handle, Arc::new(Mutex::new(Some(host))));
-            serde_json::to_vec(&reply).ok()
-        }
+            .ok()
+        }),
+        Request::Retain {
+            version: VERSION,
+            initial,
+            path,
+            full,
+        } => register(initial.task.clone(), false, || {
+            Host::retain(initial, &path, full).ok()
+        }),
+        Request::Recover {
+            version: VERSION,
+            path,
+            task,
+            run,
+            binding,
+        } => register(task.clone(), true, || {
+            Host::recover(&path, &task, &run, &binding).ok()
+        }),
         Request::Inspect {
             version: VERSION,
             journal,
             task,
         } => {
             let j = duplix_runtime::storage::Store::inspect_file(journal, "local", &task).ok()?;
-            serde_json::to_vec(&serde_json::json!({"run":j.run,"attempts":j.attempts.len(),"unsafe":j.unsafe_to_repeat()})).ok()
+            if j.task != task {
+                return None;
+            }
+            let details=j.attempts.iter().map(|(revision,a)|serde_json::json!({
+                "revision":revision,"turn":a.turn,"index":a.index,"status":a.status,"reviewed":a.reviewed,
+                "write":a.write,"impact":a.impact
+            })).collect::<Vec<_>>();
+            serde_json::to_vec(&serde_json::json!({"run":j.run,"attempts":j.attempts.len(),"unsafe":j.unsafe_to_repeat(),"details":details})).ok()
         }
         Request::Host {
             version: VERSION,
@@ -57,15 +147,16 @@ pub fn request(input: Request) -> Option<Vec<u8>> {
             command,
         } => {
             let slot = HOSTS.lock().ok()?.get(&handle)?.clone();
-            let reply = slot.lock().ok()?.as_mut()?.command(handle, command).ok()?;
-            serde_json::to_vec(&reply).ok()
+            slot.send(handle, command)
         }
         Request::Close {
             version: VERSION,
             handle,
         } => {
             let slot = HOSTS.lock().ok()?.remove(&handle)?;
-            slot.lock().ok()?.take()?;
+            slot.closing.store(true, Ordering::Release);
+            slot.host.lock().ok()?.take()?;
+            TASKS.lock().ok()?.remove(&slot.task);
             Some(b"{}".to_vec())
         }
         _ => None,
@@ -94,5 +185,47 @@ mod tests {
         for v in stale {
             assert!(send(v).is_none())
         }
+    }
+
+    #[test]
+    fn saturated_close_fences_waiters_and_task() {
+        use std::{
+            thread,
+            time::{Duration, Instant},
+        };
+        let open = json!({"op":"open","version":1,"initial":{"rules":1,"run":"one","task":"queue","goal":"demo","binding":"v","millis":1000,"steps":5}});
+        let handle = send(open.clone()).unwrap()["handle"].as_u64().unwrap();
+        let slot = HOSTS.lock().unwrap()[&handle].clone();
+        let lock = slot.host.lock().unwrap();
+        let view = json!({"op":"host","version":1,"handle":handle,"command":{"op":"view"}});
+        let waiters: Vec<_> = (0..MAX_WAITERS)
+            .map(|_| {
+                let cmd = view.clone();
+                thread::spawn(move || send(cmd))
+            })
+            .collect();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while slot.queued.load(Ordering::Acquire) != MAX_WAITERS {
+            assert!(Instant::now() < deadline);
+            thread::yield_now()
+        }
+        assert!(send(view.clone()).is_none());
+        let closing =
+            thread::spawn(move || send(json!({"op":"close","handle":handle,"version":1})));
+        while !slot.closing.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline);
+            thread::yield_now()
+        }
+        assert!(send(open.clone()).is_none());
+        drop(lock);
+        for waiter in waiters {
+            assert!(waiter.join().unwrap().is_none())
+        }
+        assert!(closing.join().unwrap().is_some());
+        let fresh = send(open).unwrap();
+        assert_ne!(fresh["handle"], handle);
+        assert!(send(view).is_none());
+        assert!(send(json!({"op":"close","handle":fresh["handle"],"version":1})).is_some());
+        assert_eq!(slot.queued.load(Ordering::Acquire), 0);
     }
 }

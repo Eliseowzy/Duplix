@@ -16,8 +16,8 @@ import DuplixCore
     }
     @Published var config = false
     @Published var secret = "" { didSet { if config { status = "" } } }
-    @Published var minutes = UserDefaults.standard.object(forKey: "duplix.minutes") as? Int ?? 10 {
-        didSet { UserDefaults.standard.set(minutes, forKey: "duplix.minutes") }
+    @Published var minutes = 10 {
+        didSet { if desktop != nil { UserDefaults.standard.set(minutes, forKey: "duplix.minutes.v1") } }
     }
     @Published var draft = "" { didSet { lastInput = Date() } }
     @Published var question = ""
@@ -34,7 +34,7 @@ import DuplixCore
     private var approval: CheckedContinuation<Bool, Never>?
     private var pendingRecipient: String?
     private let consentStore: UserDefaults
-    static let consentKey = "duplix.approvedRecipient.v2"
+    static let consentKey = "duplix.approvedRecipient.v3"
 
     // Only the last recipient is approved. The legacy Boolean never grants access.
     var recipient: String? { profile.recipient }
@@ -47,6 +47,13 @@ import DuplixCore
     private var startedAt: Date?
     private var retryGoal: (task: UUID, text: String)?
     private(set) var taskID = UUID()
+    private(set) var executionID = UUID()
+    private(set) var closing: UUID?
+    struct ResultItem {
+        let id = UUID()
+        let text: String
+    }
+    private(set) var resultItems = [ResultItem]()
     private var voiceRun: UUID?
     private var pendingProfile: Profile?
     private var pendingMinutes: Int?
@@ -57,6 +64,9 @@ import DuplixCore
 
     @Published var journalEnabled = UserDefaults.standard.bool(forKey: "duplix.journal.v1") {
         didSet { UserDefaults.standard.set(journalEnabled, forKey: "duplix.journal.v1") }
+    }
+    @Published var recoveryEnabled = UserDefaults.standard.bool(forKey: "duplix.recovery.v1") {
+        didSet { UserDefaults.standard.set(recoveryEnabled, forKey: "duplix.recovery.v1") }
     }
     var showHistory: (() -> Void)?
     var hidePanel: (() -> Void)?
@@ -100,7 +110,9 @@ import DuplixCore
     private var reply: CheckedContinuation<String?, Never>?
     private var pending: Input?
     private var epoch = UUID()
-    private var requesting = false
+    @Published private(set) var requesting = false
+    private var voiceRequest = UUID()
+    var requestMicrophone: () async -> Bool = { await AVCaptureDevice.requestAccess(for: .audio) }
     private var lastInput = Date()
 
     init(connect: @escaping @MainActor (Profile, String?) throws -> Conversation = { profile, draft in
@@ -123,6 +135,15 @@ import DuplixCore
         self.permitted = permitted
         profile = Self.savedProfile()
         if let ownedDesktop = desktop {
+            do {
+                let source = try Source.read(.standard, store: .local)
+                let selected = UserDefaults.standard.object(forKey: "duplix.minutes.v1") as? Int ??
+                    source.legacyMinutes ?? 10
+                minutes = [5, 10, 20].contains(selected) ? selected : 10
+                if source.legacyMinutes != nil {
+                    status = "已读取 0.4.0 设置，请重新核对密钥并保存，旧授权不会自动沿用"
+                }
+            } catch { status = "无法核实原模型设置，请先修复配置" }
             ownedDesktop.showPointer = { [weak self] in self?.showPointer?($0) }
             ownedDesktop.checkPointerValid = { [interruption] in interruption.isActiveActionValid() }
             ownedDesktop.yieldFocus = { [weak self] in self?.yieldFocus?() }
@@ -184,6 +205,14 @@ import DuplixCore
     }
 
     private func releaseSession() {
+        if voiceRun != nil {
+            voiceRequest = UUID()
+            voiceRun = nil
+            micTimeout?.cancel()
+            requesting = false
+            mic.stop()
+            recording = false
+        }
         connection?.close()
         connection = nil
         if activeOperator?.unsafeToRepeat == true { retryGoal = nil }
@@ -200,6 +229,14 @@ import DuplixCore
 
     func interrupt(_ reason: String = "已停止", failed: Bool = false) {
         epoch = UUID()
+        if busy, let task {
+            let id = executionID
+            closing = id
+            Task { [weak self] in
+                await task.value
+                if self?.closing == id { self?.closing = nil }
+            }
+        }
         task?.cancel()
         releaseSession()
         micTimeout?.cancel()
@@ -295,18 +332,43 @@ import DuplixCore
 
     func revokeConsent() {
         consentStore.removeObject(forKey: Self.consentKey)
+        consentStore.removeObject(forKey: "duplix.approvedRecipient.v2")
         consentStore.removeObject(forKey: "duplix.consent")
         if consentNeeded || busy || recording { interrupt() }
     }
 
-    func start(_ input: Input, task: UUID = UUID()) {
+    func resumeQuestion() {
+        guard recoveryEnabled, !busy, !recording, hasConsent, permitted(), secret.isEmpty else {
+            status = "请先确认当前模型、共享授权和系统权限"
+            return
+        }
+        do {
+            let settings = try ConfigurationStore.local.view()
+            guard !settings.disabled, try settings.current?.profile == profile else { throw Failure.key }
+            _ = try Vault.secret(for: profile)
+            let lease = try DesktopLease()
+            let (task, id, run) = try ActionLogs.recovery.resume(binding: Operator.binding(profile))
+            withExtendedLifetime(lease) {}
+            guard let goal = run.restored?.goal else { throw Failure.protocolError }
+            config = false
+            start(.text(goal), task: task, recovery: (id, run))
+        } catch { status = "无法核实待答任务或配置，未续跑" }
+    }
+
+    func start(_ input: Input, task: UUID = UUID(), recovery: (UUID, EmbeddedRun)? = nil) {
         if let issue = configurationIssue { status = "右键打开模型设置 · " + issue; return }
+        if desktop != nil && profile.credentialID == nil {
+            status = "请先在模型设置中核对接收方和密钥并保存"
+            return
+        }
         let auto = continuous
         interrupt("")
         taskID = task
+        executionID = recovery?.0 ?? UUID()
+        resultItems = []
         if case .text(let goal) = input {
             question = goal
-            retryGoal = (taskID, goal)
+            retryGoal = recovery == nil ? (taskID, goal) : nil
         } else {
             question = "语音指令"
             retryGoal = nil
@@ -341,6 +403,10 @@ import DuplixCore
         let approvedProfile = profile
         let approvedSeconds = minutes * 60
         let logActions = desktop != nil && journalEnabled
+        let retain = desktop != nil && recoveryEnabled && approvedProfile.credentialID != nil && {
+            if case .text = input { return true }
+            return false
+        }()
         (eyes as? Screen)?.maxBytes = approvedProfile.service == .qwen ? 180_000 : 360_000
         if historyEnabled() {
             history = RunRecorder(store: historyStore, goal: question, profile: profile)
@@ -358,10 +424,10 @@ import DuplixCore
                 }
                 if assistant.desktop != nil {
                     let settings = try ConfigurationStore.local.view()
-                    if let selected = settings.current {
-                        guard !settings.disabled, try selected.profile == approvedProfile else {
-                            throw Failure.stalled("模型配置或凭据已变更，请重新核对设置")
-                        }
+                    guard let selected = settings.current, !settings.disabled,
+                          try selected.profile == approvedProfile,
+                          try selected.credential_ref == Vault.account(approvedProfile) else {
+                        throw Failure.stalled("模型配置或凭据已变更，请重新核对设置")
                     }
                 }
                 let conversation = try assistant.connect(approvedProfile, nil)
@@ -369,7 +435,29 @@ import DuplixCore
                 let op = Operator(conversation: conversation, hands: assistant.hands, eyes: assistant.eyes, seconds: approvedSeconds,
                                   interruption: assistant.interruption)
                 op.taskID = task
-                if logActions {
+                op.runID = assistant.executionID
+                op.reconnect = { [weak assistant] in
+                    guard let assistant, assistant.epoch == id, assistant.hasConsent,
+                          assistant.profile == approvedProfile else { throw Failure.interrupted }
+                    let fresh = try assistant.connect(approvedProfile, nil)
+                    assistant.connection = fresh
+                    return fresh
+                }
+                if assistant.desktop != nil {
+                    op.authorize = { [weak assistant] in
+                        guard let assistant, assistant.epoch == id, assistant.hasConsent else { throw Failure.interrupted }
+                        let view = try ConfigurationStore.local.view()
+                        guard !view.disabled else { throw Failure.key }
+                        if let binding = view.current {
+                            guard try binding.profile == approvedProfile else { throw Failure.stalled("模型绑定已变化，请重新核实") }
+                        } else if approvedProfile.credentialID != nil { throw Failure.key }
+                    }
+                }
+                if let recovery { op.recovery = recovery }
+                else if retain {
+                    op.recoverable = true
+                    op.journal = try ActionLogs.recovery.prepare(task: task, run: op.runID)
+                } else if logActions {
                     op.journal = try ActionLogs.local.prepare(task: task, run: op.runID)
                 }
                 op.history = assistant.history
@@ -408,6 +496,7 @@ import DuplixCore
         case .answer(let text): answer = text
         case .finished(let message, let card):
             answer = message
+            resultItems = (card?.items ?? []).map { ResultItem(text: $0) }
             showResults?(card)
         }
         endHistory("已完成", answer)
@@ -423,7 +512,7 @@ import DuplixCore
             status = "当前模型暂不支持语音输入，请直接输入文字"
             return
         }
-        guard !requesting, !recording else { return }
+        guard !requesting, !recording, !busy || activeOperator != nil else { return }
         let steering = busy && activeOperator != nil
         voiceRun = steering ? activeOperator?.runID : nil
         if steering { activeOperator?.beginSupplement() }
@@ -432,9 +521,12 @@ import DuplixCore
         continuous = automatic
         requesting = true
         let id = epoch
+        let request = UUID()
+        voiceRequest = request
         Task {
-            let granted = await AVCaptureDevice.requestAccess(for: .audio)
-            guard id == epoch, requesting else { return }
+            let granted = await requestMicrophone()
+            guard id == epoch, request == voiceRequest, requesting,
+                  !steering || (busy && activeOperator != nil && voiceRun == activeOperator?.runID) else { return }
             requesting = false
             guard granted else {
                 if steering { interrupt("无法取得补充语音，任务已停止") }
@@ -459,19 +551,33 @@ import DuplixCore
         }
     }
 
+    func abandonSupplement() {
+        guard let voiceRun, let op = activeOperator, op.runID == voiceRun else { return }
+        voiceRequest = UUID()
+        requesting = false
+        micTimeout?.cancel()
+        mic.stop()
+        recording = false
+        continuous = false
+        self.voiceRun = nil
+        op.abandonSupplement()
+        status = "已放弃本次补充"
+    }
+
     func endVoice() {
         if requesting && voiceRun != nil { interrupt("已取消补充录音，任务已停止"); return }
         requesting = false
         guard recording else { return }
         recording = false
         micTimeout?.cancel()
-        defer { voiceRun = nil }
+        let recordingRun = voiceRun
+        voiceRun = nil
         guard let bytes = mic.stop() else { interrupt("录音过短或不可用，请重试"); return }
-        if let voiceRun, voiceRun != activeOperator?.runID {
-            status = "原任务已结束，补充语音已丢弃"
-            return
-        }
-        if steer(bytes) {
+        if let recordingRun {
+            guard recordingRun == activeOperator?.runID, steer(bytes) else {
+                interrupt("原任务已结束，补充语音已丢弃")
+                return
+            }
             if continuous { beginVoice(automatic: true) }
             return
         }

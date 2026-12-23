@@ -12,6 +12,9 @@ import DuplixCore
     var offered = [String]()
     var finished = false
     var queue = [[Event]]()
+    var failRead: Int?
+    var sentReads = 0
+    var errors = [Int: Failure]()
     var delay: Duration?
     var setupDelay: Duration?
     private var waiter: CheckedContinuation<Void, Error>?
@@ -23,6 +26,9 @@ import DuplixCore
         if let setupDelay { try await sleepInterruptible(setupDelay) }
     }
     func next() async throws -> [Event] {
+        sentReads += 1
+        if sentReads == failRead { throw URLError(.networkConnectionLost) }
+        if let error = errors[sentReads] { throw error }
         if let delay { try await sleepInterruptible(delay) }
         return queue.isEmpty ? [.text("no more"), .end] : queue.removeFirst()
     }
@@ -1286,7 +1292,7 @@ private final class RejectedRequestProtocol: URLProtocol, @unchecked Sendable {
         let view = remote.view()
         return Companion.Command(session: try #require(view["session"] as? String), id: id, action: "submit",
                                  value: text, version: 1, cursor: try #require(view["cursor"] as? Int),
-                                 task: try #require(view["task"] as? String))
+                                 task: try #require(view["task"] as? String), run: view["run"] as? String)
     }
     let start = try command("a", "query")
     #expect(remote.apply(start))
@@ -1345,4 +1351,321 @@ private final class RejectedRequestProtocol: URLProtocol, @unchecked Sendable {
     #expect(approvals == 2)
     #expect(hands.actions.count == 1)
     #expect(op.unsafeToRepeat)
+}
+
+@Test @MainActor func recoverFirstQuestionRequiresLiveBindingAndNewAnswer() async throws {
+    let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = ActionLogs(root: directory)
+    let live = Live()
+    let binding = try Operator.binding(live.wire.profile)
+    let task = UUID(), id = UUID()
+    let path = try store.prepare(task: task, run: id)
+    do {
+        let r = try EmbeddedRun(task: task, run: id, goal: "synthetic", binding: binding,
+                                seconds: 60, journal: path, recoverable: true)
+        try r.fact(["kind": "start"])
+        let call: Object = ["id": "q", "name": "ask_user", "arguments": ["question": "Which file?"]]
+        try r.fact(["kind": "tools", "calls": [call]])
+        #expect(r.phase == "asking")
+    }
+    #expect(throws: Failure.self) { try store.resume(binding: "changed") }
+    #expect(throws: Failure.self) { try store.resume(binding: binding, now: Date().addingTimeInterval(86410)) }
+    let (same, original, restored) = try store.resume(binding: binding)
+    #expect(same == task && original == id && restored.revision == 2)
+    let hands = FakeHands()
+    let op = Operator(conversation: live, hands: hands, eyes: FakeEyes(), seconds: 60)
+    op.taskID = same
+    op.recovery = (original, restored)
+    op.ask = { question in
+        #expect(question == "Which file?")
+        #expect(live.sent.isEmpty)
+        return "README"
+    }
+    live.queue = [tools(("finish_task", ["message": "ok"]))]
+    let result = try await op.run(.text("synthetic"))
+    #expect(result == .finished(message: "ok", card: nil))
+    #expect(restored.phase == "terminal" && hands.actions.isEmpty)
+    #expect(throws: Failure.self) { try store.resume(binding: binding) }
+}
+
+@Test @MainActor func recoveryRejectsPendingVoiceAndRevocation() throws {
+    for revoked in [false, true] {
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = ActionLogs(root: directory)
+        let task = UUID(), run = UUID()
+        let file = try store.prepare(task: task, run: run)
+        let r = try EmbeddedRun(task: task, run: run, goal: "test", binding: "v", seconds: 45, journal: file, recoverable: true)
+        try r.fact(["kind": "start"])
+        let call: Object = ["id": "q", "name": "ask_user", "arguments": ["question": "Which?"]]
+        try r.fact(["kind": "tools", "calls": [call]])
+        if revoked { try r.revoke() } else { try r.block(UUID()) }
+        #expect(throws: Failure.self) { try store.resume(binding: "v") }
+    }
+}
+
+@Test @MainActor func reconnectedSessionsRejectChangedProviderIds() async throws {
+    for service in [Service.qwen, .deepSeek] {
+        let profile = Profile(service: service)
+        let old = Live(profile: profile), new = Live(profile: profile)
+        let hands = FakeHands()
+        old.queue = [tools(("type", ["text": "once"])) + [.text("late"), .end],
+                     tools(("type", ["text": "old session"]))]
+        hands.onPerform = { _ in old.failRead = 2; return "original receipt" }
+        new.queue = [tools(("type", ["text": "once"]))]
+        let op = Operator(conversation: old, hands: hands, eyes: FakeEyes(), seconds: 10)
+        op.reconnect = { new }
+        do {
+            _ = try await op.run(.text("synthetic"))
+            Issue.record("duplicate was not detected")
+        } catch Failure.stalled(let reason) {
+            #expect(reason.contains("重复操作"))
+        }
+        #expect(old.finished && old.sentReads == 2)
+        #expect(new.sentReads == 1 && new.sent.count == 1)
+        #expect(hands.actions == [.type("once", enter: false)])
+        #expect(op.unsafeToRepeat)
+    }
+}
+
+@Test @MainActor func reconnectRequiresContextAndSingleTurnDeadline() async throws {
+    let old = Live(), new = Live()
+    old.failRead = 1
+    let op = Operator(conversation: old, hands: FakeHands(), eyes: FakeEyes(), seconds: 10)
+    op.reconnect = { new }
+    await #expect(throws: Failure.self) { try await op.run(.text("synthetic")) }
+    #expect(new.sentReads == 0)
+    let stream = Live()
+    stream.delay = .milliseconds(60)
+    stream.queue = Array(repeating: [.text("slow")], count: 12)
+    let slow = Operator(conversation: stream, hands: FakeHands(), eyes: FakeEyes(), seconds: 10, turnTimeout: .milliseconds(145))
+    await #expect(throws: Failure.self) { try await slow.run(.text("synthetic")) }
+    #expect(stream.sentReads < 5)
+}
+
+@Test @MainActor func retryBudgetAndBackoffCancellation() async throws {
+    for cancel in [true, false] {
+        let live = Live(profile: Profile(service: .deepSeek))
+        live.errors = [1: .retryable(503), 2: .retryable(429)]
+        let op = Operator(conversation: live, hands: FakeHands(), eyes: FakeEyes(), seconds: 12)
+        let task = Task { try await op.run(.text("synthetic")) }
+        try await waitFor { live.sentReads == 1 }
+        if cancel { task.cancel() }
+        _ = try? await task.value
+        #expect(live.sentReads == (cancel ? 1 : 2))
+    }
+}
+
+@Test @MainActor func segmentedTakeoverReleasesKeysAndPreservesEvidence() async throws {
+    for lost in [false, true] {
+        let posting = TextPosting(String(repeating: "a", count: 40), enter: true)
+        var sends = 0, keys = 0, returns = 0
+        do {
+            try await posting.perform(validate: {
+                if sends == 2 { throw Failure.interrupted }
+            }, send: { segment in
+                keys += 1
+                defer { keys -= 1 }
+                if segment == .enter { returns += 1 }
+                sends += 1
+                if lost && sends == 2 { throw Failure.interrupted }
+                return true
+            })
+            Issue.record("Should stop before Return")
+        } catch Failure.interrupted {}
+        #expect(returns == 0 && keys == 0)
+        #expect(posting.impact == ["known": lost ? 1 : 2, "uncertain": lost ? 1 : 0, "remaining": 1])
+        await #expect(throws: Failure.self) { try await posting.perform(validate: {}, send: { _ in sends += 1; return true }) }
+        #expect(sends == 2)
+    }
+}
+
+@Test @MainActor func deletionAfterRenameDoesNotRestoreOldJournal() throws {
+    let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let logs = ActionLogs(root: root.appending(path: "Log"))
+    let file = try logs.prepare(task: UUID(), run: UUID())
+    try Data("retired".utf8).write(to: file)
+    let pending = root.appending(path: ".Log-deleting")
+    try FileManager.default.moveItem(at: logs.root, to: pending)
+    _ = try ActionLogs(root: logs.root).prepare(task: UUID(), run: UUID())
+    #expect(!FileManager.default.fileExists(atPath: pending.path))
+    #expect(!FileManager.default.fileExists(atPath: file.path))
+}
+
+@Test func recoveryRequiresProcessIncarnationOwnershipAndReadback() {
+    let pid = ProcessIdentity(pid: 7, startSec: 10, startUsec: 0)
+    let reused = ProcessIdentity(pid: 7, startSec: 11, startUsec: 0)
+    let row = FlippedAXAttribute(process: pid, attribute: .manualAccessibility)
+    var writes = 0
+    var enabled: Bool? = true
+    func pending(_ current: ProcessIdentity, owned: Bool, success: Bool = false) -> Bool {
+        ManualAccessibilityController.needsRecovery(row, current: current, owned: owned, read: { enabled }, restore: {
+            writes += 1
+            if success { enabled = false }
+        })
+    }
+    #expect(!pending(reused, owned: true))
+    #expect(pending(pid, owned: false))
+    enabled = nil
+    #expect(pending(pid, owned: true))
+    #expect(writes == 0)
+    enabled = true
+    #expect(pending(pid, owned: true))
+    #expect(!pending(pid, owned: true, success: true))
+    #expect(!pending(pid, owned: true, success: true))
+    #expect(writes == 2)
+}
+
+@Test func failedKeychainCandidateSurvivesCleanupInterruptionWithoutReuse() throws {
+    let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let file = directory.appending(path: "settings.sqlite")
+    let settings = ConfigurationStore(file: file)
+    var a = Profile(service: .qwen)
+    a.credentialID = UUID()
+    let old = try Vault.account(a)
+    _ = try settings.activate(a, credential: old, base: 0)
+    var b = a
+    b.credentialID = UUID()
+    let candidate = try Vault.account(b)
+    var keychain = Set([old])
+    try settings.stage(candidate)
+    keychain.insert(candidate)
+    #expect(throws: EmbeddedRun.Invalid.self) { try settings.activate(b, credential: candidate, base: 0) }
+    let reopened = ConfigurationStore(file: file)
+    #expect(try reopened.view().current?.profile == a)
+    #expect(throws: Failure.self) { try reopened.collect { _ in throw Failure.key } }
+    #expect(throws: EmbeddedRun.Invalid.self) { try reopened.activate(b, credential: candidate, base: 1) }
+    try ConfigurationStore(file: file).collect { keychain.remove($0) }
+    #expect(keychain == [old])
+    #expect(try reopened.view().staged.isEmpty)
+    try reopened.disable(credential: old)
+    #expect(try reopened.view().disabled)
+    #expect(throws: EmbeddedRun.Invalid.self) { try reopened.activate(a, credential: old, base: 1) }
+}
+
+@Test @MainActor func escapeTargetsDesktopWhileAnotherCardIsWaiting() async throws {
+    let live = Live(), hands = FakeHands()
+    live.delay = .seconds(5)
+    let desktop = make(live, hands: hands)
+    desktop.start(.text("synthetic"))
+    try await waitFor { live.sentReads == 1 }
+    let board = ReviewBoard { _, _, _ in try await Task.sleep(for: .milliseconds(60)); return [] }
+    let archive = ReviewArchive(repositories: ["one"], since: 0, through: 100, records: ["one": []])
+    let query = try board.open(archive)
+    try board.answer(query, reviewer: "user")
+    let waiting = try board.open(archive)
+    let monitor = InputMonitor(interruption: desktop.interruption, sharedPointer: desktop.sharedPointer)
+    monitor.isBusy = { desktop.busy }
+    monitor.isPromptOpen = { true }
+    monitor.onDoubleEscape = { desktop.clear() }
+    for stamp: UInt64 in [2_000_000_000, 2_210_000_000] {
+        let event = try #require(CGEvent(keyboardEventSource: nil, virtualKey: 53, keyDown: true))
+        event.timestamp = stamp
+        event.setIntegerValueField(.eventSourceUnixProcessID, value: 0)
+        monitor.process(event: event, type: .keyDown, allowRewrite: false)
+    }
+    #expect(!desktop.busy && hands.actions.isEmpty && live.finished)
+    try await waitFor { board.cards.first?.complete == true }
+    #expect(board.cards[0].text.contains("已覆盖全部仓库"))
+    #expect(board.selected == waiting.id && board.cards.last?.questionID == waiting.questionID)
+    board.close()
+}
+
+@Test @MainActor func migrationRequiresExplicitAdoptionAndSeparatesOldSettings() throws {
+    let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+    let suite = "test-" + UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer {
+        try? FileManager.default.removeItem(at: directory)
+        defaults.removePersistentDomain(forName: suite)
+    }
+    let file = directory.appending(path: "new.sqlite")
+    let store = ConfigurationStore(file: file)
+    #expect(try Assistant.Source.read(defaults, store: store).legacyMinutes == nil)
+    defaults.set(false, forKey: "duplix.history")
+    defaults.set(Data("damaged".utf8), forKey: "duplix.profile")
+    #expect(throws: (any Error).self) { try Assistant.Source.read(defaults, store: store) }
+    let old = Profile(service: .qwen)
+    let encoded = try JSONEncoder().encode(old)
+    defaults.set(encoded, forKey: "duplix.profile")
+    defaults.set(20, forKey: "duplix.minutes")
+    defaults.set(old.recipient, forKey: "duplix.approvedRecipient.v2")
+    let source = try Assistant.Source.read(defaults, store: store)
+    #expect(source.profile == old && source.legacyMinutes == 20)
+    #expect(!FileManager.default.fileExists(atPath: file.path))
+    var current = old
+    current.credentialID = UUID()
+    let account = try Vault.account(current)
+    try store.stage(account)
+    #expect(try ConfigurationStore(file: file).view().generation == 0)
+    #expect(throws: EmbeddedRun.Invalid.self) { try store.activate(current, credential: account, base: 0, importedMinutes: 99) }
+    #expect(try store.view().generation == 0)
+    let active = try store.activate(current, credential: account, base: 0, importedMinutes: source.legacyMinutes)
+    #expect(active.imported_minutes == 20 && active.generation == 1 && active.staged.isEmpty)
+    #expect(defaults.data(forKey: "duplix.profile") == encoded)
+    #expect(defaults.object(forKey: Assistant.consentKey) == nil && !defaults.bool(forKey: "duplix.history"))
+    defaults.set(Data("modified by old copy".utf8), forKey: "duplix.profile")
+    let reopened = try Assistant.Source.read(defaults, store: ConfigurationStore(file: file))
+    #expect(reopened.profile == current && reopened.legacyMinutes == nil)
+    #expect(try store.view().generation == 1)
+}
+
+@Test @MainActor func repeatedHostIdentityRejectedWhileActive() throws {
+    let task = UUID()
+    let first = try EmbeddedRun(task: task, run: UUID(), goal: "test", binding: "v", seconds: 15)
+    #expect(throws: EmbeddedRun.Invalid.self) {
+        try EmbeddedRun(task: task, run: UUID(), goal: "other", binding: "v", seconds: 15)
+    }
+    try first.fact(["kind": "start"])
+    try first.fact(["kind": "cancel"])
+    try first.fact(["kind": "cleaned"])
+    #expect(first.phase == "terminal")
+}
+
+@Test @MainActor func queryAndVirtualDesktopAgreeOnReviewIdentities() async throws {
+    let source = ReviewArchive(repositories: ["a", "b"], since: 1, through: 5, records: [
+        "a": [.init(number: 11, reviewer: "me", requestedAt: 2, title: "Docs")],
+        "b": [.init(number: 20, reviewer: "me", requestedAt: 5, title: "Build"),
+              .init(number: 21, reviewer: "other", requestedAt: 3, title: "Other")]
+    ])
+    let board = ReviewBoard()
+    let card = try board.open(source)
+    try board.answer(card, reviewer: "me")
+    try await waitFor { board.cards[0].complete }
+    let virtual = Live(), hands = FakeHands(), eyes = FakeEyes()
+    let expected = ["a#11 · Docs", "b#20 · Build"]
+    virtual.queue = [tools(("inspect_ui", [:])), tools(("finish_task", ["message": "me · 2", "items": expected]))]
+    let outcome = try await Operator(conversation: virtual, hands: hands, eyes: eyes, seconds: 60).run(.text("me · a,b · 1...5"))
+    guard case .finished(_, let result) = outcome else { Issue.record("no desktop result"); return }
+    #expect(board.cards[0].lines == result?.items)
+    #expect(eyes.captures > 0 && hands.actions.isEmpty)
+}
+
+@Test @MainActor func abandoningOneRecordingDoesNotAuthorizeALateMicrophoneCallback() async throws {
+    let live = Live(), hands = FakeHands()
+    live.delay = .milliseconds(100)
+    live.queue = [tools(("type", ["text": "draft"])), tools(("finish_task", ["message": "done"]))]
+    let assistant = make(live, hands: hands)
+    var grants = [CheckedContinuation<Bool, Never>]()
+    assistant.requestMicrophone = { await withCheckedContinuation { grants.append($0) } }
+    assistant.start(.text("query"))
+    try await waitFor { live.sentReads == 1 }
+    assistant.beginVoice()
+    try await waitFor { grants.count == 1 }
+    try await Task.sleep(for: .milliseconds(150))
+    #expect(hands.actions.isEmpty)
+    assistant.abandonSupplement()
+    assistant.beginVoice()
+    try await waitFor { grants.count == 2 }
+    grants[0].resume(returning: false)
+    try await Task.sleep(for: .milliseconds(50))
+    #expect(assistant.busy && assistant.requesting && hands.actions.isEmpty)
+    assistant.abandonSupplement()
+    grants[1].resume(returning: false)
+    try await waitFor { !assistant.busy }
+    #expect(hands.actions.count == 1)
+    #expect(!assistant.requesting && !assistant.recording)
 }

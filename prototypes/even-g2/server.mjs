@@ -40,6 +40,7 @@ export const server = createServer(async (req, res) => {
   if (native && (path === '/events' || path === '/action') &&
       new URL(req.url, url).searchParams.get('ticket') !== ticket) return fail(403)
   if (req.method === 'GET' && path === '/events') {
+    if (sockets.size >= 16) return fail(429)
     res.writeHead(200, { 'Content-Type': 'text/event-stream' })
     if (frame) res.write(frame)
     sockets.add(res)

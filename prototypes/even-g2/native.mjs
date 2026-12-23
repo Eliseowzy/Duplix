@@ -36,7 +36,10 @@ export function createNative(publish) {
   })
   function command(c) {
     if (closed) return 503
-    if (!['submit', 'stop'].includes(c.action) || typeof c.id !== 'string' || !c.id) return 400
+    if (!['submit', 'stop', 'select', 'back', 'reset'].includes(c.action) || typeof c.id !== 'string' || !c.id) return 400
+    if (c.version !== 1 || !Number.isSafeInteger(c.cursor) || c.cursor < 0 ||
+        !['session', 'task', 'value'].every(k => typeof c[k] === 'string') ||
+        (c.run != null && typeof c.run !== 'string')) return 400
     if (pending.has(c.id)) return 409
     if (pending.size >= 16 && c.action !== 'stop') return 429
     if (pending.size >= 32) return 429

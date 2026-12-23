@@ -93,6 +93,7 @@ import DuplixCore
         guard let lease = try? DesktopLease() else { exit(2) }
         defer { withExtendedLifetime(lease) {} }
         let hands = Desktop()
+        hands.validateDispatch = { try lease.validate() }
         defer {
             hands.releaseAll()
             hands.restoreParkedCursor()

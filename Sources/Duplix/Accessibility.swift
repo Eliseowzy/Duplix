@@ -27,9 +27,19 @@ final class ManualAccessibilityController: @unchecked Sendable {
 
     private let lock = NSLock()
     private var pending: [FlippedAXAttribute] = []
+    // A pre-write intent alone cannot prove who enabled an AX flag.
+    private var confirmed = Set<FlippedAXAttribute>()
+    private weak var lease: DesktopLease?
     private var storageAvailable = true
+
+    func attach(_ lease: DesktopLease) throws {
+        try lease.validate()
+        lock.lock()
+        defer { lock.unlock() }
+        self.lease = lease
+    }
     private var ledger = ManualAccessibilityLedger()
-    var stateFile: URL? = URL.applicationSupportDirectory.appending(path: "Duplix/ax-enablement.json")
+    var stateFile: URL? = URL.applicationSupportDirectory.appending(path: "Duplix/ax-enablement-v1.json")
 
     private static func readBool(_ axApp: AXUIElement, attribute: AXEnablementAttribute) -> Bool? {
         var current: CFTypeRef?
@@ -43,17 +53,21 @@ final class ManualAccessibilityController: @unchecked Sendable {
     private func flipOn(_ app: AXUIElement, _ id: ProcessIdentity, attribute: AXEnablementAttribute) -> ManualAXOutcome {
         guard let original = Self.readBool(app, attribute: attribute) else { return .failed }
         if original { return .alreadyOn }
-        let item = FlippedAXAttribute(process: id, attribute: attribute)
-        guard storageAvailable, let file = stateFile, !pending.contains(item),
+        guard let lease, (try? lease.validate()) != nil else { return .failed }
+        let item = FlippedAXAttribute(process: id, attribute: attribute, owner: lease.generation)
+        guard storageAvailable, let file = stateFile,
+              !pending.contains(where: { $0.process == id && $0.attribute == attribute }),
               Self.persist(pending + [item], to: file) else { return .failed }
         pending.append(item)
-        guard ProcessIdentity.of(id.pid) == id, Self.readBool(app, attribute: attribute) == false else {
+        guard (try? lease.validate()) != nil, ProcessIdentity.of(id.pid) == id, Self.readBool(app, attribute: attribute) == false else {
             pending.removeLast()
             storageAvailable = Self.persist(pending, to: file)
             return .failed
         }
-        AXUIElementSetAttributeValue(app, attribute.rawValue as CFString, kCFBooleanTrue)
-        return Self.readBool(app, attribute: attribute) == true ? .flipped : .failed
+        guard AXUIElementSetAttributeValue(app, attribute.rawValue as CFString, kCFBooleanTrue) == .success,
+              Self.readBool(app, attribute: attribute) == true else { return .failed }
+        confirmed.insert(item)
+        return .flipped
     }
 
     /// Turns on web Accessibility for Chromium browsers / Electron apps if currently off.
@@ -107,29 +121,46 @@ final class ManualAccessibilityController: @unchecked Sendable {
     func restoreAfterCrash() {
         lock.lock()
         defer { lock.unlock() }
-        guard let file = stateFile, FileManager.default.fileExists(atPath: file.path) else { return }
+        guard let lease, (try? lease.validate()) != nil, let file = stateFile, FileManager.default.fileExists(atPath: file.path) else { return }
         guard let data = try? Data(contentsOf: file),
               let records = try? JSONDecoder().decode([FlippedAXAttribute].self, from: data) else {
             storageAvailable = false
             return
         }
+        guard records.count <= ManualAccessibilityLedger.maxSavedRows else { storageAvailable = false; return }
         pending = records
+        confirmed.removeAll()
         restorePending()
     }
 
+    /// True keeps an unresolved intent for a later check. Read-back is
+    /// required after restoration, and the process incarnation must match.
+    static func needsRecovery(_ item: FlippedAXAttribute, current: ProcessIdentity, owned: Bool,
+                              read: () -> Bool?, restore: () -> Void) -> Bool {
+        guard current == item.process else { return false }
+        guard let enabled = read() else { return true }
+        guard enabled else { return false }
+        guard owned else { return true }
+        restore()
+        return read() != false
+    }
+
     private func restorePending() {
-        guard storageAvailable, let file = stateFile, !pending.isEmpty else { return }
+        guard storageAvailable, let lease, (try? lease.validate()) != nil, let file = stateFile, !pending.isEmpty else { return }
         pending = pending.filter { item in
             let pid = item.process.pid
             guard let current = ProcessIdentity.of(pid) else { return kill(pid, 0) == 0 || errno != ESRCH }
             guard current == item.process else { return false }
             let app = AXUIElementCreateApplication(pid)
             AXUIElementSetMessagingTimeout(app, Self.messagingTimeout)
-            guard let enabled = Self.readBool(app, attribute: item.attribute) else { return true }
-            if !enabled { return false }
-            AXUIElementSetAttributeValue(app, item.attribute.rawValue as CFString, kCFBooleanFalse)
-            return Self.readBool(app, attribute: item.attribute) != false
+            return Self.needsRecovery(item, current: current, owned: confirmed.contains(item), read: {
+                Self.readBool(app, attribute: item.attribute)
+            }, restore: {
+                guard (try? lease.validate()) != nil, ProcessIdentity.of(pid) == item.process else { return }
+                AXUIElementSetAttributeValue(app, item.attribute.rawValue as CFString, kCFBooleanFalse)
+            })
         }
+        confirmed.formIntersection(pending)
         storageAvailable = Self.persist(pending, to: file)
     }
 
@@ -855,6 +886,14 @@ enum FrontWindow {
 @MainActor final class AccessibilityContext {
     let enabler: ManualAccessibilityController
     private(set) var observation: ContinuousClock.Instant?
+    private(set) var tableID: UUID?
+    private var process: ProcessIdentity?
+    private var refreshID = UUID()
+    func matches(_ shot: Shot) -> Bool {
+        guard let process, tableID != nil, tableID == shot.tableID, observation == shot.capturedAt,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == process.pid else { return false }
+        return ProcessIdentity.of(process.pid) == process
+    }
     private(set) var latestSnapshot: PageSnapshot?
     private(set) var liveElements: [Int: LiveUIElement] = [:]
 
@@ -864,6 +903,10 @@ enum FrontWindow {
 
     /// Captures a bounded AX snapshot for the active display off the main thread.
     func refresh(displayFrame: CGRect, capturedAt: ContinuousClock.Instant = .now, detailed: Bool = false, query: String? = nil) async -> PageSnapshot? {
+        let generation = UUID()
+        refreshID = generation
+        tableID = nil
+        process = nil
         guard let app = NSWorkspace.shared.frontmostApplication else {
             latestSnapshot = nil
             liveElements.removeAll()
@@ -873,6 +916,7 @@ enum FrontWindow {
         let pid = app.processIdentifier
         let bundleID = app.bundleIdentifier
         let name = app.localizedName ?? "unknown"
+        let identity = ProcessIdentity.of(pid)
         let read = Task.detached(priority: .userInitiated) {
             AccessibilityReader.captureSnapshot(
                 appName: name,
@@ -890,8 +934,11 @@ enum FrontWindow {
         } onCancel: {
             read.cancel()
         }
-        guard !Task.isCancelled else { return nil }
-        let current = NSWorkspace.shared.frontmostApplication?.processIdentifier == pid ? result : nil
+        guard !Task.isCancelled, refreshID == generation else { return nil }
+        let current = identity != nil && ProcessIdentity.of(pid) == identity &&
+            NSWorkspace.shared.frontmostApplication?.processIdentifier == pid ? result : nil
+        process = identity
+        tableID = current == nil ? nil : generation
         observation = capturedAt
         latestSnapshot = current?.snapshot
         liveElements = current?.liveElements ?? [:]
@@ -913,6 +960,9 @@ enum FrontWindow {
     }
 
     func cleanup() {
+        refreshID = UUID()
+        process = nil
+        tableID = nil
         observation = nil
         latestSnapshot = nil
         liveElements.removeAll()

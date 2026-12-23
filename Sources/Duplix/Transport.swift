@@ -85,7 +85,13 @@ enum Vault {
          kSecAttrSynchronizable as String:false]
     }
     static func secret(for profile: Profile) throws -> String {
-        var q = query(try account(profile))
+        let account = try account(profile)
+        guard profile.credentialID != nil else {
+            if profile.permitsEmptyKey { return "" }
+            throw Failure.key
+        }
+        guard try !ConfigurationStore.local.view().retired.contains(account) else { throw Failure.key }
+        var q = query(account)
         q[kSecReturnData as String] = true
         var value: CFTypeRef?
         let status = SecItemCopyMatching(q as CFDictionary, &value)

@@ -126,9 +126,12 @@ struct PanelView: View {
                 .font(.system(size: 16, weight: .medium)).textFieldStyle(.plain)
                 .disabled(model.awaitingLocalApproval || model.consentNeeded || (model.busy && model.prompt.isEmpty))
                 .onSubmit { model.submit() }
+            if model.busy && (model.recording || model.requesting) {
+                Button { model.abandonSupplement() } label: { Image(systemName: "mic.slash") }.help("放弃本次补充，继续原任务")
+            }
             if model.recording {
                 Button { model.endVoice() } label: { Image(systemName: "mic.fill").foregroundStyle(.red) }.help("说完了")
-            } else if model.busy && model.profile.service.isRealtime && !model.awaitingLocalApproval {
+            } else if model.busy && !model.requesting && model.profile.service.isRealtime && !model.awaitingLocalApproval {
                 Button { model.beginVoice() } label: { Image(systemName: "mic") }.help("边做边说 · 补充或修改要求")
             }
             if model.busy {

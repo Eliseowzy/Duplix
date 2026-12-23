@@ -183,6 +183,22 @@ impl Shell {
         }
         self.journal.settle(revision, impact)
     }
+    /// Keep the reservation for a new review, never let a restored writer use
+    /// the pre-crash claim even when the action had no consent prompt.
+    pub fn retire_precrash_claim(&mut self) -> Result<()> {
+        if self
+            .journal
+            .attempts
+            .get(&self.state.revision())
+            .is_some_and(|a| a.status == Status::Claimed && a.epoch == self.epoch)
+        {
+            self.epoch = self
+                .epoch
+                .checked_add(1)
+                .ok_or("expired execution generation")?;
+        }
+        Ok(())
+    }
     pub fn revoke(&mut self) {
         self.authorized = false;
         self.epoch += 1
@@ -235,10 +251,19 @@ impl Shell {
                     | Event::Tools { .. }
                     | Event::Reads { .. }
                     | Event::End { .. }
+                    | Event::Reconnect
                     | Event::RetryModel { .. }
             )
         {
             return Err("blocked");
+        }
+        if matches!(event, Event::Reconnect)
+            && !self
+                .entries
+                .last()
+                .is_some_and(|e| matches!(e.command.input.event, Event::Observed { .. }))
+        {
+            return Err("no acknowledged tool context");
         }
         if self.state.phase() == &Phase::Executing && matches!(event, Event::Result { .. }) {
             let id = command.attempt.ok_or("missing attempt")?;

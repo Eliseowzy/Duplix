@@ -16,6 +16,7 @@ pub enum Verdict {
     Pending,
     Cancelled,
     Missing,
+    TimedOut,
     Pass(u32),
     Fail(u32),
 }
@@ -24,14 +25,19 @@ struct Report {
     request: Request,
     verdict: Verdict,
     withdrawn: bool,
+    #[serde(default)]
+    rule: Option<Check>,
 }
 #[derive(Default, Serialize, Deserialize)]
 pub struct Evaluation {
     reports: BTreeMap<String, Report>,
+    #[serde(default)]
+    batches: BTreeMap<String, (String, Vec<String>)>,
 }
 impl Evaluation {
     pub fn accept(&mut self, id: &str, request: Request, retention_allowed: bool) -> Result<()> {
         if !retention_allowed
+            || self.batches.contains_key(id)
             || id.is_empty()
             || request.binding.is_empty()
             || request.evidence.is_empty()
@@ -57,6 +63,7 @@ impl Evaluation {
                 request,
                 verdict: Verdict::Pending,
                 withdrawn: false,
+                rule: None,
             },
         );
         Ok(())
@@ -92,6 +99,20 @@ impl Evaluation {
             .withdrawn = true;
         Ok(())
     }
+    pub fn remove_evidence(&mut self, evidence: &str) -> usize {
+        let mut count = 0;
+        for report in self
+            .reports
+            .values_mut()
+            .filter(|r| !evidence.is_empty() && r.request.evidence == evidence)
+        {
+            report.request.evidence.clear();
+            report.rule = None;
+            report.withdrawn = true;
+            count += 1;
+        }
+        count
+    }
     pub fn valid(&self, id: &str, binding: &str) -> bool {
         let mut stack = vec![id];
         let mut seen = std::collections::BTreeSet::new();
@@ -102,12 +123,145 @@ impl Evaluation {
             let Some(r) = self.reports.get(key) else {
                 return false;
             };
-            if r.withdrawn || r.request.binding != binding || !matches!(r.verdict, Verdict::Pass(_))
+            if r.withdrawn
+                || r.request.evidence.is_empty()
+                || r.request.binding != binding
+                || !matches!(r.verdict, Verdict::Pass(_))
             {
                 return false;
             }
             stack.extend(r.request.required.iter().map(String::as_str));
         }
         true
+    }
+}
+
+/// Input to the fixed offline evaluator. It receives only the allowed
+/// predicates, never handles or a closure with access to the source material.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Check {
+    pub version: String,
+    pub facts: BTreeMap<String, Option<bool>>,
+}
+impl Check {
+    pub fn unmet(&self) -> Vec<&str> {
+        self.facts
+            .iter()
+            .filter_map(|(name, fact)| (*fact != Some(true)).then_some(name.as_str()))
+            .collect()
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Summary {
+    pub applicable: usize,
+    pub measured: usize,
+    pub passed: usize,
+    pub missing: usize,
+    pub pending: usize,
+}
+impl Summary {
+    pub fn measured_pass_rate(&self) -> Option<(usize, usize)> {
+        (self.measured != 0).then_some((self.passed, self.measured))
+    }
+}
+impl Evaluation {
+    pub fn check(&mut self, id: &str, check: Check) -> Result<Verdict> {
+        if check.version.is_empty()
+            || check.facts.is_empty()
+            || check.facts.keys().any(String::is_empty)
+        {
+            return Err("incomplete rule");
+        }
+        let r = self.reports.get(id).ok_or("unknown evaluation")?;
+        if r.withdrawn {
+            return Err("withdrawn");
+        }
+        if r.verdict != Verdict::Pending {
+            return if r.rule.as_ref() == Some(&check) {
+                Ok(r.verdict.clone())
+            } else {
+                Err("evaluation conflict")
+            };
+        }
+        let score = if check.facts.values().any(Option::is_none) {
+            None
+        } else {
+            Some(
+                check
+                    .facts
+                    .values()
+                    .filter(|v| **v == Some(true))
+                    .count()
+                    .try_into()
+                    .map_err(|_| "excessive facts")?,
+            )
+        };
+        let verdict = self.publish(id, score)?;
+        self.reports.get_mut(id).ok_or("unknown evaluation")?.rule = Some(check);
+        Ok(verdict)
+    }
+    pub fn timeout(&mut self, id: &str) -> Result<Verdict> {
+        let r = self.reports.get_mut(id).ok_or("unknown evaluation")?;
+        if r.withdrawn || !matches!(r.verdict, Verdict::Pending | Verdict::TimedOut) {
+            return Err("already finalized");
+        }
+        r.verdict = Verdict::TimedOut;
+        Ok(r.verdict.clone())
+    }
+    /// A batch is for measurement only. Its identity cannot be submitted as
+    /// approval evidence, and every read rechecks component validity.
+    pub fn group(&mut self, id: &str, binding: &str, samples: Vec<String>) -> Result<Summary> {
+        if id.is_empty()
+            || samples.is_empty()
+            || self.reports.contains_key(id)
+            || samples
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                != samples.len()
+        {
+            return Err("invalid sample set");
+        }
+        if let Some((old, ids)) = self.batches.get(id) {
+            if old != binding || *ids != samples {
+                return Err("batch conflict");
+            }
+        } else {
+            self.measure(binding, &samples)?;
+            self.batches.insert(id.into(), (binding.into(), samples));
+        }
+        self.summary(id)
+    }
+    pub fn summary(&self, id: &str) -> Result<Summary> {
+        let (binding, samples) = self.batches.get(id).ok_or("unknown batch")?;
+        self.measure(binding, samples)
+    }
+    fn measure(&self, binding: &str, samples: &[String]) -> Result<Summary> {
+        let mut counts = Summary {
+            applicable: samples.len(),
+            measured: 0,
+            passed: 0,
+            missing: 0,
+            pending: 0,
+        };
+        for sample in samples {
+            let r = self.reports.get(sample).ok_or("unknown report")?;
+            if r.withdrawn
+                || r.request.binding != binding
+                || r.request.required.iter().any(|id| !self.valid(id, binding))
+            {
+                return Err("review required");
+            }
+            match r.verdict {
+                Verdict::Pending => counts.pending += 1,
+                Verdict::Pass(_) => {
+                    counts.measured += 1;
+                    counts.passed += 1;
+                }
+                Verdict::Fail(_) => counts.measured += 1,
+                _ => counts.missing += 1,
+            }
+        }
+        Ok(counts)
     }
 }

@@ -176,3 +176,76 @@ fn review_refusal_limit_and_feedback() {
         [Effect::Cleanup]
     );
 }
+
+#[test]
+fn duplicate_failure_and_stale_receipts_do_not_reopen_a_join() {
+    for fail_b in [false, true] {
+        let mut init = initial();
+        init.steps = 10;
+        let mut s = State::new(init).unwrap();
+        for e in &sample()["events"].as_array().unwrap()[..2] {
+            s = step(&s, from_value(e.clone()).unwrap()).next_state;
+        }
+        let expected = [
+            Some("A".to_string()),
+            (!fail_b).then(|| "B".to_string()),
+            Some("C".to_string()),
+        ];
+        let mut joins = 0;
+        let mut turns = 0;
+        for (i, id) in [1, 1, 2, 0, 0].into_iter().enumerate() {
+            let t = send(
+                &s,
+                Event::ReadResult {
+                    id,
+                    value: expected[id as usize].clone(),
+                },
+            );
+            if [1, 4].contains(&i) {
+                assert_eq!(s, t.next_state);
+                assert!(t.effects.is_empty());
+            }
+            for effect in t.effects {
+                match effect {
+                    Effect::Joined { results } => {
+                        assert_eq!(results, expected);
+                        joins += 1;
+                    }
+                    Effect::Model { .. } => turns += 1,
+                    _ => panic!("unexpected join effect"),
+                }
+            }
+            s = t.next_state;
+        }
+        assert_eq!((s.steps(), joins, turns), (3, 1, 1));
+        let t = send(
+            &s,
+            Event::Reads {
+                queries: vec!["new".into()],
+            },
+        );
+        assert!(matches!(t.effects.as_slice(), [Effect::Read { id: 3, .. }]));
+        let next = t.next_state;
+        let stale = send(
+            &next,
+            Event::ReadResult {
+                id: 0,
+                value: Some("old".into()),
+            },
+        );
+        assert_eq!(next, stale.next_state);
+        assert!(stale.effects.is_empty());
+        assert_eq!(
+            send(
+                &next,
+                Event::ReadResult {
+                    id: 3,
+                    value: Some("new".into())
+                }
+            )
+            .next_state
+            .steps(),
+            4
+        );
+    }
+}

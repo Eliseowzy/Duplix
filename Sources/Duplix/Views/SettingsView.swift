@@ -5,6 +5,7 @@ struct SettingsView: View {
     @ObservedObject var model: Assistant
     @State private var showingModels = false
     @State private var confirmErase = false
+    @State private var confirmRecoveryErase = false
 
     private func settingRow(_ label: String, @ViewBuilder content: () -> some View) -> some View {
         HStack(spacing: 10) {
@@ -145,6 +146,23 @@ struct SettingsView: View {
                         Button("删除", role: .destructive) {
                             do { try ActionLogs.local.erase(); model.status = "动作日志已删除" }
                             catch { model.status = "无法删除动作日志" }
+                        }
+                    }
+                    Toggle("保存文字任务的执行记录并允许接续首轮提问", isOn: $model.recoveryEnabled)
+                    Text("限已保存独立凭据的配置。保存目标、工具参数和回执，含敏感文字，不存图像、音频或密钥。适用任务的动作日志并入执行记录。24 小时内可接续，文件保留到手动删除。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    HStack {
+                        Button("接续待答问题") { model.resumeQuestion() }.disabled(!model.recoveryEnabled || model.busy)
+                        Button("核对执行记录") {
+                            do { model.status = try ActionLogs.recovery.latest() }
+                            catch { model.status = "没有可核实的执行记录" }
+                        }
+                        Button("删除执行记录", role: .destructive) { confirmRecoveryErase = true }.disabled(model.busy)
+                    }
+                    .confirmationDialog("删除所有执行记录及其中的动作日志？", isPresented: $confirmRecoveryErase) {
+                        Button("删除", role: .destructive) {
+                            do { try ActionLogs.recovery.erase(); model.status = "执行记录已删除" }
+                            catch { model.status = "无法删除执行记录" }
                         }
                     }
                     if let issue = model.configurationIssue {

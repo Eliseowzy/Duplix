@@ -54,12 +54,22 @@ impl Run {
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let db = Connection::open(path).map_err(io)?;
+        let format: i64 = db
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .map_err(io)?;
+        if !(0..=1).contains(&format) {
+            return Err("unsupported storage version");
+        }
         db.execute_batch("PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;
  CREATE TABLE IF NOT EXISTS runs(owner TEXT NOT NULL,task TEXT NOT NULL,run TEXT NOT NULL,
  version INTEGER NOT NULL,journal BLOB NOT NULL,snapshot BLOB,PRIMARY KEY(owner,task),UNIQUE(run));
  CREATE TABLE IF NOT EXISTS links(owner TEXT NOT NULL,task TEXT NOT NULL,command TEXT NOT NULL,
  issued INTEGER NOT NULL,expires INTEGER NOT NULL, PRIMARY KEY(owner,task), UNIQUE(owner,command));
+ CREATE TABLE IF NOT EXISTS adoptions(run TEXT PRIMARY KEY,proposal TEXT NOT NULL,generation INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS governance(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL,body BLOB NOT NULL);").map_err(io)?;
+        if format == 0 {
+            db.pragma_update(None, "user_version", 1).map_err(io)?;
+        }
         Ok(Self { db })
     }
     pub fn create(&mut self, owner: &str, initial: Initial, mode: Mode) -> Result<Run> {
@@ -120,9 +130,19 @@ impl Store {
                 .query_row("SELECT body FROM governance WHERE id=1", [], |r| r.get(0))
                 .map_err(io)?;
             let registry: Registry = serde_json::from_slice(&bytes).map_err(io)?;
-            if registry.resolve(scopes)? != expected {
+            let (proposal, binding) = registry.selection(scopes)?;
+            if binding != expected {
                 return Err("binding changed");
             }
+            tx.execute(
+                "INSERT INTO adoptions VALUES(?1,?2,?3)",
+                params![
+                    initial.run,
+                    proposal,
+                    i64::try_from(registry.generation()).map_err(io)?
+                ],
+            )
+            .map_err(io)?;
         }
         let shell = Shell::new(initial)?;
         let j = shell.journal();
@@ -157,10 +177,19 @@ impl Store {
             owner: owner.into(),
         })
     }
-    pub fn inspect_file(path: impl AsRef<Path>, owner: &str, task: &str) -> Result<Journal> {
+    pub(crate) fn read_only(path: impl AsRef<Path>) -> Result<Self> {
         let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(io)?;
-        Self { db }.inspect(owner, task)
+        let format: i64 = db
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .map_err(io)?;
+        if !(0..=1).contains(&format) {
+            return Err("unsupported storage version");
+        }
+        Ok(Self { db })
+    }
+    pub fn inspect_file(path: impl AsRef<Path>, owner: &str, task: &str) -> Result<Journal> {
+        Self::read_only(path)?.inspect(owner, task)
     }
     pub fn inspect(&self, owner: &str, task: &str) -> Result<Journal> {
         let raw: Vec<u8> = self
@@ -235,6 +264,16 @@ impl Store {
         binding: &str,
         authorization: Option<(&str, i64)>,
     ) -> Result<Run> {
+        self.recover_checked(owner, task, binding, authorization, |_| Ok(()))
+    }
+    pub(crate) fn recover_checked(
+        &mut self,
+        owner: &str,
+        task: &str,
+        binding: &str,
+        authorization: Option<(&str, i64)>,
+        check: impl FnOnce(&Shell) -> Result<()>,
+    ) -> Result<Run> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -258,7 +297,7 @@ impl Store {
             params![owner,task],
             |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))
         ).map_err(io)?;
-        let shell: Shell = serde_json::from_slice(&snapshot).map_err(io)?;
+        let mut shell: Shell = serde_json::from_slice(&snapshot).map_err(io)?;
         shell.verify()?;
         if shell.state().initial().binding != binding
             || shell.journal().task != task
@@ -266,10 +305,12 @@ impl Store {
         {
             return Err("invalid recovery facts");
         }
+        check(&shell)?;
+        shell.retire_precrash_claim()?;
         // Fence every pre-crash writer. An outstanding dispatch never gets another start signal.
         tx.execute(
-            "UPDATE runs SET version=version+1 WHERE owner=?1 AND task=?2",
-            params![owner, task],
+            "UPDATE runs SET version=version+1,snapshot=?3 WHERE owner=?1 AND task=?2",
+            params![owner, task, serde_json::to_vec(&shell).map_err(io)?],
         )
         .map_err(io)?;
         tx.commit().map_err(io)?;
@@ -298,6 +339,55 @@ impl Store {
                 .db
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(io)?;
+            let adopted: Option<String> = tx
+                .query_row(
+                    "SELECT proposal FROM adoptions WHERE run=?1",
+                    [&j.run],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(io)?;
+            let fresh = &next.entries()[run.shell.entries().len()..];
+            let dispatch = j.attempts.iter().any(|(id, a)| {
+                a.status == duplix_shell::Status::Dispatching
+                    && run
+                        .shell
+                        .journal()
+                        .attempts
+                        .get(id)
+                        .is_none_or(|old| old.status != a.status)
+            });
+            let judgments = fresh
+                .iter()
+                .filter_map(|e| match &e.command.input.event {
+                    duplix_shell::Event::Judgment { report, allow } => Some((report, *allow)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            if (dispatch && adopted.is_some()) || !judgments.is_empty() {
+                let bytes: Vec<u8> = tx
+                    .query_row("SELECT body FROM governance WHERE id=1", [], |r| r.get(0))
+                    .map_err(io)?;
+                let registry: Registry = serde_json::from_slice(&bytes).map_err(io)?;
+                if dispatch
+                    && let Some(id) = adopted
+                    && !matches!(
+                        registry.status(&id),
+                        Some(crate::adaptation::ProposalState::Activated(_))
+                    )
+                {
+                    return Err("execution dependency revoked");
+                }
+                for (report, allow) in judgments {
+                    if !allow
+                        || !registry
+                            .evaluation
+                            .valid(report, &next.state().initial().binding)
+                    {
+                        return Err("judgment withdrawn");
+                    }
+                }
+            }
             let n=tx.execute("UPDATE runs SET version=version+1,journal=?1,snapshot=?2 WHERE owner=?3 AND run=?4 AND version=?5",params![serde_json::to_vec(j).map_err(io)?,snapshot,run.owner,j.run,run.version]).map_err(io)?;
             if n != 1 {
                 return Err("stale writer");
@@ -308,11 +398,19 @@ impl Store {
         run.shell = next;
         Ok(output)
     }
+    pub fn adoption(&self, owner: &str, run: &str) -> Result<(String, i64)> {
+        self.db.query_row("SELECT proposal,generation FROM adoptions JOIN runs USING(run) WHERE owner=?1 AND run=?2",params![owner,run],|r|Ok((r.get(0)?,r.get(1)?))).map_err(io)
+    }
     pub fn erase(&mut self, owner: &str, task: &str) -> Result<()> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(io)?;
+        tx.execute(
+            "DELETE FROM adoptions WHERE run IN (SELECT run FROM runs WHERE owner=?1 AND task=?2)",
+            params![owner, task],
+        )
+        .map_err(io)?;
         tx.execute(
             "DELETE FROM links WHERE owner=?1 AND task=?2",
             params![owner, task],

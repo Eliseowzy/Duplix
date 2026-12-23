@@ -18,6 +18,7 @@ pub enum Event {
     Start,
     /// The previous permit never started. A new attempt requires new review.
     Recheck,
+    Reconnect,
     End {
         output: String,
         speech: bool,
@@ -157,6 +158,10 @@ pub struct State {
     phase: Phase,
     turn: u32,
     retried: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reconnected_at: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    writes: Vec<Action>,
     budget: Budget,
     remaining_ms: u64,
     reserved: u32,
@@ -197,6 +202,8 @@ impl State {
             phase: Phase::Ready,
             turn: 0,
             retried: false,
+            reconnected_at: None,
+            writes: vec![],
             budget: Budget::default(),
             reserved: 0,
             narration: Narration::default(),
@@ -308,6 +315,10 @@ impl State {
                     continue;
                 }
             };
+            if self.reconnected_at.is_some() && self.writes.contains(&action) {
+                self.fail("连接恢复后收到重复操作，请核实之前的结果", out);
+                return;
+            }
             self.serial.active = Some(action.clone());
             self.reserved = 1;
             match action {
@@ -375,6 +386,16 @@ impl State {
                 self.fail("未核实外部操作结果，请先确认，勿重复执行", out)
             }
             (Ready, Start) => self.model(out),
+            (Model, Reconnect)
+                if !self.retried && self.reconnected_at.is_none() && self.turn > 1 =>
+            {
+                self.reconnected_at = Some(self.turn);
+                self.retried = true;
+                out.push(Effect::Model {
+                    turn: self.turn,
+                    retry: true,
+                });
+            }
             (Model, RetryModel { status })
                 if !self.retried && matches!(status, 429 | 500 | 502 | 503 | 504) =>
             {
@@ -431,7 +452,9 @@ impl State {
                     self.phase = Reading;
                     self.results.clear();
                     self.reserved = queries.len() as u32;
-                    for (id, query) in (0..).zip(queries) {
+                    // Completed batches charge one step per receipt, including failures.
+                    // Never recycle an ID while late results can reach this Run.
+                    for (id, query) in (self.steps()..).zip(queries) {
                         self.pending.insert(id);
                         out.push(Effect::Read { id, query });
                     }
@@ -495,6 +518,12 @@ impl State {
                     self.verification.push(self.turn)
                 }
                 if performed {
+                    if !matches!(
+                        action,
+                        Action::Ask { .. } | Action::Wait { .. } | Action::InspectUi { .. }
+                    ) {
+                        self.writes.push(action.clone());
+                    }
                     self.serial.performed.push(action)
                 }
                 self.reserved = 0;

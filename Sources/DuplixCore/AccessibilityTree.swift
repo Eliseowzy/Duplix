@@ -59,7 +59,13 @@ public struct FlippedAXAttribute: Hashable, Codable, Sendable {
     public let process: ProcessIdentity
     public let attribute: AXEnablementAttribute
 
-    public init(process: ProcessIdentity, attribute: AXEnablementAttribute) {
+    public let owner: UUID?
+    public let original: Bool?
+    public let requested: Bool?
+    public init(process: ProcessIdentity, attribute: AXEnablementAttribute, owner: UUID? = nil) {
+        self.owner = owner
+        original = owner == nil ? nil : false
+        requested = owner == nil ? nil : true
         self.process = process
         self.attribute = attribute
     }

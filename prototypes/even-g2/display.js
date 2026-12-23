@@ -44,7 +44,11 @@ export function draw(canvas, s) {
   }
   const foot = (t) => write(t, 32, 267, 19, 170)
   rect(0, 0, 576, 288, 0, 0)
-  if (s.draft) {
+  if (s.kind === 'idle' && !s.draft) {
+    head('Duplix')
+    lines('等待指令', 147, 30, 2)
+    foot('请在输入框中提交任务')
+  } else if (s.draft) {
     write('正在输入', 32, 119, 21, 180)
     lines(s.draft + '▏', 163, 28, 3, true)
   } else if (s.kind === 'list' || s.kind === 'choice') {
@@ -63,7 +67,7 @@ export function draw(canvas, s) {
     head(s.title)
     write(s.text, 32, 119, 31, 255, 514, 600)
     s.lines.forEach((line, i) => write(line, 32, 169 + i * 38, 24, 210))
-    foot('输入追问，或单击返回')
+    foot(s.session ? '单击返回结果列表' : '输入追问，或单击返回')
   } else if (s.kind === 'card') {
     head(s.title)
     lines(s.text, 114, 26, 4)
@@ -71,7 +75,7 @@ export function draw(canvas, s) {
   } else if (s.kind === 'running' || s.kind === 'notice') {
     write(s.title, 32, 144, 24, 190)
     lines(s.text, 189, 26, 2)
-    if (s.kind === 'running') foot('可继续输入要求，长按停止')
+    if (s.kind === 'running' && !s.stopping) foot(s.session && !s.question ? '长按停止' : '可继续输入要求，长按停止')
   }
 }
 export async function connect(canvas, send) {

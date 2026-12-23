@@ -11,17 +11,23 @@ public struct Shot: Sendable, Equatable {
     public let displayID: CGDirectDisplayID?
     /// Monotonic timestamp binding proposed actions to the frame the model saw.
     public let capturedAt: ContinuousClock.Instant
+    public let tableID: UUID?
+    public func withTable(_ id: UUID?) -> Shot {
+        Shot(jpeg: jpeg, frame: frame, displayID: displayID, capturedAt: capturedAt,
+             fingerprint: fingerprint, uiState: uiState, tableID: id)
+    }
     /// Compact grayscale sample below the menu bar, used to detect visual progress.
     public let fingerprint: [UInt8]
     /// Semantic Accessibility state signature (URL, window title, focus, top elements) when available.
     public let uiState: String?
     public init(jpeg: Data, frame: CGRect, displayID: CGDirectDisplayID? = nil,
                 capturedAt: ContinuousClock.Instant = .now, fingerprint: [UInt8] = [],
-                uiState: String? = nil) {
+                uiState: String? = nil, tableID: UUID? = nil) {
         self.jpeg = jpeg
         self.frame = frame
         self.displayID = displayID
         self.capturedAt = capturedAt
+        self.tableID = tableID
         self.fingerprint = fingerprint
         self.uiState = uiState
     }

@@ -40,10 +40,14 @@ pub struct Proposal {
 pub struct Registry {
     pub evaluation: Evaluation,
     generation: u64,
+    #[serde(default)]
+    imported_minutes: Option<u32>,
     proposals: BTreeMap<String, Proposal>,
     grants: BTreeMap<String, String>,
     revoked: BTreeSet<String>,
     disabled: BTreeSet<String>,
+    #[serde(default)]
+    staged: BTreeSet<String>,
     active: BTreeMap<String, String>,
     history: BTreeMap<String, u64>,
 }
@@ -65,7 +69,25 @@ impl Store {
         Ok(result)
     }
 }
+#[derive(Debug, PartialEq, Eq)]
+pub enum ProposalState {
+    Prepared,
+    Withdrawn,
+    Activated(u64),
+    ReviewRequired(u64),
+}
 impl Registry {
+    pub fn status(&self, id: &str) -> Option<ProposalState> {
+        let p = self.proposals.get(id)?;
+        let valid = self.evaluation.valid(&p.report, &p.binding.id)
+            && !self.disabled.contains(&p.binding.credential_ref);
+        Some(match self.history.get(id) {
+            Some(v) if valid => ProposalState::Activated(*v),
+            Some(v) => ProposalState::ReviewRequired(*v),
+            None if self.revoked.contains(id) || !valid => ProposalState::Withdrawn,
+            None => ProposalState::Prepared,
+        })
+    }
     pub fn generation(&self) -> u64 {
         self.generation
     }
@@ -130,22 +152,27 @@ impl Registry {
         Ok(self.generation)
     }
     pub fn resolve(&self, scopes: &[&str]) -> Result<&Binding> {
+        self.selection(scopes).map(|(_, b)| b)
+    }
+    pub(crate) fn selection(&self, scopes: &[&str]) -> Result<(&str, &Binding)> {
         let mut matches = scopes
             .iter()
             .collect::<BTreeSet<_>>()
             .into_iter()
             .filter_map(|s| self.active.get(*s))
-            .map(|id| &self.proposals[id])
+            .map(|id| (id.as_str(), &self.proposals[id]))
             .collect::<Vec<_>>();
-        matches.sort_by_key(|p| std::cmp::Reverse(p.priority));
-        let p = matches.first().ok_or("no binding")?;
-        if matches.get(1).is_some_and(|q| p.priority == q.priority)
+        matches.sort_by_key(|(_, p)| std::cmp::Reverse(p.priority));
+        let (id, p) = matches.first().ok_or("no binding")?;
+        if matches
+            .get(1)
+            .is_some_and(|(_, q)| p.priority == q.priority)
             || self.disabled.contains(&p.binding.credential_ref)
             || !self.evaluation.valid(&p.report, &p.binding.id)
         {
             return Err("ambiguous or invalid binding");
         }
-        Ok(&p.binding)
+        Ok((id, &p.binding))
     }
 }
 
@@ -157,6 +184,9 @@ pub struct View {
     pub current: Option<Binding>,
     pub previous: Option<Binding>,
     pub disabled: bool,
+    pub staged: Vec<String>,
+    pub retired: Vec<String>,
+    pub imported_minutes: Option<u32>,
 }
 impl Registry {
     fn view(&self) -> View {
@@ -179,6 +209,9 @@ impl Registry {
             .map(|(_, p)| p.binding.clone());
         View {
             generation: self.generation,
+            staged: self.staged.iter().cloned().collect(),
+            retired: self.disabled.iter().cloned().collect(),
+            imported_minutes: self.imported_minutes,
             disabled: current.is_some() && self.resolve(&["desktop"]).is_err(),
             current,
             previous,
@@ -214,10 +247,15 @@ impl Registry {
         }
         // This offline rule only certifies completeness. Endpoint, permission
         // and Keychain checks belong to the trusted host, and run again at use.
-        let score = ["service", "model"]
-            .iter()
-            .filter(|key| model[**key].as_str().is_some_and(|v| !v.trim().is_empty()))
-            .count() as u32;
+        let facts = ["service", "model"]
+            .into_iter()
+            .map(|key| {
+                (
+                    key.to_owned(),
+                    Some(model[key].as_str().is_some_and(|v| !v.trim().is_empty())),
+                )
+            })
+            .collect();
         let report = format!("config:{id}");
         self.evaluation.accept(
             &report,
@@ -229,7 +267,13 @@ impl Registry {
             },
             true,
         )?;
-        self.evaluation.publish(&report, Some(score))?;
+        self.evaluation.check(
+            &report,
+            crate::evaluation::Check {
+                version: "desktop-profile-1".into(),
+                facts,
+            },
+        )?;
         self.propose(
             &id,
             Proposal {
@@ -242,13 +286,15 @@ impl Registry {
         )?;
         self.approve(&id, "local-settings")?;
         self.activate(&id)?;
+        self.staged
+            .remove(&self.proposals[&id].binding.credential_ref);
         Ok(())
     }
 }
 
 pub fn settings(path: &str, change: Settings) -> Result<View> {
-    let mut store = Store::open(path)?;
     if matches!(change, Settings::View) {
+        let mut store = Store::read_only(path)?;
         let (version, bytes) = store.governance()?;
         let reg = if version == 0 {
             Registry::default()
@@ -257,6 +303,7 @@ pub fn settings(path: &str, change: Settings) -> Result<View> {
         };
         return Ok(reg.view());
     }
+    let mut store = Store::open(path)?;
     store.transact(|r| {
         match change {
             Settings::Activate {
@@ -264,7 +311,19 @@ pub fn settings(path: &str, change: Settings) -> Result<View> {
                 base,
                 profile,
                 credential,
+                imported_minutes,
             } => {
+                if let Some(minutes) = imported_minutes {
+                    if base != 0
+                        || !matches!(minutes, 5 | 10 | 20)
+                        || (r.generation != 0
+                            && (!r.history.contains_key(&id)
+                                || r.imported_minutes != Some(minutes)))
+                    {
+                        return Err("invalid 0.4.0 import");
+                    }
+                    r.imported_minutes = Some(minutes);
+                }
                 let binding = Binding {
                     id: id.clone(),
                     model: profile,
@@ -282,6 +341,33 @@ pub fn settings(path: &str, change: Settings) -> Result<View> {
                     .filter(|p| p.id == target)
                     .ok_or("invalid rollback")?;
                 r.desktop_change(id, base, binding)?;
+            }
+            Settings::Stage { credential } => {
+                if !credential.starts_with("duplix-v1:")
+                    || r.disabled.contains(&credential)
+                    || r.proposals
+                        .values()
+                        .any(|p| p.binding.credential_ref == credential)
+                {
+                    return Err("not a fresh account");
+                }
+                r.staged.insert(credential);
+            }
+            Settings::Retire { credential } => {
+                if !r.staged.contains(&credential)
+                    || r.proposals
+                        .values()
+                        .any(|p| p.binding.credential_ref == credential)
+                {
+                    return Err("credential in use");
+                }
+                r.disable(&credential);
+            }
+            Settings::Collected { credential } => {
+                if !r.disabled.contains(&credential) {
+                    return Err("retirement required");
+                }
+                r.staged.remove(&credential);
             }
             Settings::Disable { credential } => r.disable(&credential),
             Settings::View => unreachable!(),
