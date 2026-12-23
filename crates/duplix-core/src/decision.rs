@@ -16,6 +16,8 @@ pub struct Call {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Event {
     Start,
+    /// The previous permit never started. A new attempt requires new review.
+    Recheck,
     End {
         output: String,
         speech: bool,
@@ -226,6 +228,9 @@ impl State {
     }
     pub fn remaining_ms(&self) -> u64 {
         self.remaining_ms
+    }
+    pub fn pending_reads(&self) -> &BTreeSet<u32> {
+        &self.pending
     }
     pub fn turn(&self) -> u32 {
         self.turn
@@ -444,6 +449,14 @@ impl State {
                     self.model(out)
                 }
             }
+            (Executing | Confirming, Recheck) => {
+                self.phase = Preparing;
+                self.serial.reviewed = false;
+                out.push(Effect::Prepare {
+                    index: self.serial.index - 1,
+                    action: self.serial.active.clone().unwrap(),
+                });
+            }
             (Preparing, Reviewed { required: true }) => {
                 self.phase = Confirming;
                 out.push(Effect::Confirm {
@@ -462,7 +475,11 @@ impl State {
                 },
             ) => {
                 let performed = matches!(status, Receipt::Performed | Receipt::Reviewed);
-                if matches!(status, Receipt::Invalid | Receipt::InvalidQuestion)
+                if (status == Receipt::Deferred
+                    && impact
+                        .as_ref()
+                        .is_some_and(|i| i.known > 0 || i.uncertain > 0))
+                    || matches!(status, Receipt::Invalid | Receipt::InvalidQuestion)
                     || (performed && !matches!(self.phase, Executing | Asking))
                     || (matches!(status, Receipt::Reviewed | Receipt::ReviewedRefusal)
                         && !self.serial.reviewed)

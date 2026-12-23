@@ -46,6 +46,42 @@ pub struct Journal {
     pub attempts: BTreeMap<u64, Attempt>,
 }
 impl Journal {
+    /// Only a separately verified, final receipt may settle an uncertain start.
+    /// No transition, permit or business effect is emitted by late evidence.
+    pub fn settle(&mut self, revision: u64, evidence: Impact) -> Result<()> {
+        let a = self.attempts.get_mut(&revision).ok_or("unknown attempt")?;
+        if evidence.uncertain != 0
+            || evidence
+                .known
+                .checked_add(evidence.remaining)
+                .is_none_or(|n| n == 0)
+        {
+            return Err("incomplete evidence");
+        }
+        if a.impact.as_ref() == Some(&evidence) {
+            return Ok(());
+        }
+        if !matches!(a.status, Status::Dispatching | Status::Unknown) {
+            return Err("final receipt");
+        }
+        if let Some(old) = &a.impact {
+            let total =
+                |i: &Impact| u64::from(i.known) + u64::from(i.uncertain) + u64::from(i.remaining);
+            if evidence.known < old.known
+                || evidence.remaining < old.remaining
+                || total(old) != total(&evidence)
+            {
+                return Err("inconsistent evidence");
+            }
+        }
+        a.status = if evidence.known == 0 {
+            Status::NotExecuted
+        } else {
+            Status::Completed
+        };
+        a.impact = Some(evidence);
+        Ok(())
+    }
     pub fn unsafe_to_repeat(&self) -> bool {
         self.attempts
             .values()
@@ -106,6 +142,47 @@ impl Shell {
     pub fn blocked(&self) -> bool {
         !self.blocks.is_empty() || !self.authorized
     }
+    pub fn blocks(&self) -> &BTreeSet<String> {
+        &self.blocks
+    }
+    pub fn pending(&self) -> Vec<Effect> {
+        if self.blocked() {
+            return vec![];
+        }
+        match self.state.phase() {
+            Phase::Reading => self
+                .entries
+                .iter()
+                .rev()
+                .find(|e| matches!(e.command.input.event, Event::Reads { .. }))
+                .into_iter()
+                .flat_map(|e| e.effects.iter())
+                .filter(
+                    |e| matches!(e,Effect::Read{id,..} if self.state.pending_reads().contains(id)),
+                )
+                .cloned()
+                .collect(),
+            // Never replay a start signal, an old confirmation or a model submission.
+            Phase::Asking
+            | Phase::Verifying
+            | Phase::Cleaning
+            | Phase::Preparing
+            | Phase::Observing => self
+                .entries
+                .last()
+                .and_then(|e| e.effects.last())
+                .cloned()
+                .into_iter()
+                .collect(),
+            _ => vec![],
+        }
+    }
+    pub fn settle_late(&mut self, revision: u64, impact: Impact) -> Result<()> {
+        if self.state.phase() == &Phase::Executing && self.state.revision() == revision {
+            return Err("active attempt requires receipt");
+        }
+        self.journal.settle(revision, impact)
+    }
     pub fn revoke(&mut self) {
         self.authorized = false;
         self.epoch += 1
@@ -134,6 +211,16 @@ impl Shell {
             return Err("duplicate command");
         }
         let event = &command.input.event;
+        if matches!(event, Event::Recheck)
+            && (self.blocked()
+                || self
+                    .journal
+                    .attempts
+                    .get(&command.parent)
+                    .is_some_and(|a| a.status != Status::Claimed))
+        {
+            return Err("cannot renew a consumed permit");
+        }
         if !self.authorized
             && !matches!(event, Event::Cancel | Event::Cleaned | Event::Result { .. })
         {
@@ -183,6 +270,11 @@ impl Shell {
             return Err("commit conflict");
         }
         let revision = c.transition.next_state.revision();
+        if matches!(c.command.input.event, Event::Recheck)
+            && let Some(attempt) = self.journal.attempts.get_mut(&c.command.parent)
+        {
+            attempt.status = Status::NotExecuted;
+        }
         if let Some(id) = c.command.attempt {
             let a = self
                 .journal
@@ -297,7 +389,50 @@ impl Shell {
         {
             return Err("damaged identity");
         }
+        if self.epoch == 0 || self.blocks.contains("") {
+            return Err("invalid coordination facts");
+        }
+        for (&revision, attempt) in &self.journal.attempts {
+            let Some(Effect::Execute {
+                action,
+                index,
+                reviewed,
+            }) = revision
+                .checked_sub(1)
+                .and_then(|i| self.entries.get(i as usize))
+                .and_then(|e| e.effects.last())
+            else {
+                return Err("orphan attempt");
+            };
+            let write = !matches!(
+                action,
+                action::Action::InspectUi { .. } | action::Action::Wait { .. }
+            );
+            if attempt.epoch > self.epoch
+                || attempt.write != write
+                || attempt.reviewed != *reviewed
+                || attempt.index != *index
+            {
+                return Err("invalid attempt");
+            }
+        }
         for e in &self.entries {
+            if let Some(id) = e.command.attempt {
+                let a = self.journal.attempts.get(&id).ok_or("missing attempt")?;
+                if e.command.parent != id
+                    || s.phase() != &Phase::Executing
+                    || a.turn != s.turn()
+                    || !matches!(e.command.input.event, Event::Result { .. })
+                    || matches!(a.status, Status::Claimed | Status::Dispatching)
+                {
+                    return Err("receipt mismatch");
+                }
+            } else if s.phase() == &Phase::Executing
+                && matches!(e.command.input.event, Event::Result { .. })
+            {
+                return Err("missing receipt identity");
+            }
+
             let t = step(&s, e.command.input.clone());
             if e.command.parent != s.revision()
                 || t.next_state.revision() != s.revision() + 1
