@@ -23,7 +23,32 @@ pub struct Retention<'a> {
 pub struct Store {
     db: Connection,
 }
+// The snapshot must remember which independent records it requires. A missing
+// association must never turn a previously governed Run into a standalone one.
+type Link = Option<(String, i64, i64)>;
+type Adoption = Option<(String, i64)>;
+type Snapshot = (u8, Link, Adoption, Shell);
+fn associations(db: &Connection, owner: &str, task: &str, run: &str) -> Result<(Link, Adoption)> {
+    let link = db
+        .query_row(
+            "SELECT command,issued,expires FROM links WHERE owner=?1 AND task=?2",
+            params![owner, task],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(io)?;
+    let adoption = db
+        .query_row(
+            "SELECT proposal,generation FROM adoptions WHERE run=?1",
+            [run],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(io)?;
+    Ok((link, adoption))
+}
 pub struct Run {
+    dependencies: (Link, Adoption),
     shell: Shell,
     version: i64,
     mode: Mode,
@@ -44,6 +69,7 @@ impl Run {
     }
     pub fn memory(initial: Initial) -> Result<Self> {
         Ok(Self {
+            dependencies: (None, None),
             shell: Shell::new(initial)?,
             version: 0,
             mode: Mode::Memory,
@@ -146,11 +172,6 @@ impl Store {
         }
         let shell = Shell::new(initial)?;
         let j = shell.journal();
-        let snap = if mode == Mode::Full {
-            Some(serde_json::to_vec(&shell).map_err(io)?)
-        } else {
-            None
-        };
         if let Some(r) = retention {
             tx.execute(
                 "INSERT INTO links VALUES(?1,?2,?3,?4,?5)",
@@ -158,6 +179,12 @@ impl Store {
             )
             .map_err(io)?;
         }
+        let dependencies = associations(&tx, owner, &j.task, &j.run)?;
+        let snap = if mode == Mode::Full {
+            Some(serde_json::to_vec(&(1u8, &dependencies.0, &dependencies.1, &shell)).map_err(io)?)
+        } else {
+            None
+        };
         tx.execute(
             "INSERT INTO runs VALUES(?1,?2,?3,0,?4,?5)",
             params![
@@ -172,6 +199,7 @@ impl Store {
         tx.commit().map_err(io)?;
         Ok(Run {
             shell,
+            dependencies,
             version: 0,
             mode,
             owner: owner.into(),
@@ -192,15 +220,19 @@ impl Store {
         Self::read_only(path)?.inspect(owner, task)
     }
     pub fn inspect(&self, owner: &str, task: &str) -> Result<Journal> {
-        let raw: Vec<u8> = self
+        let (id, raw): (String, Vec<u8>) = self
             .db
             .query_row(
-                "SELECT journal FROM runs WHERE owner=?1 AND task=?2",
+                "SELECT run,journal FROM runs WHERE owner=?1 AND task=?2",
                 params![owner, task],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .map_err(io)?;
-        serde_json::from_slice(&raw).map_err(io)
+        let journal: Journal = serde_json::from_slice(&raw).map_err(io)?;
+        if journal.task != task || journal.run != id {
+            return Err("journal identity mismatch");
+        }
+        Ok(journal)
     }
     /// Expired and missing associations both require manual reconciliation.
     pub fn lookup(
@@ -210,17 +242,17 @@ impl Store {
         original: Option<&str>,
         now: i64,
     ) -> Result<Journal> {
-        let raw: Vec<u8> = self
+        let (run, raw): (String, Vec<u8>) = self
             .db
             .query_row(
-                "SELECT journal FROM runs JOIN links USING(owner,task)
+                "SELECT run,journal FROM runs JOIN links USING(owner,task)
           WHERE owner=?1 AND task=?2 AND (?3 IS NULL OR command=?3) AND issued<=?4 AND ?4<expires",
                 params![owner, task, original, now],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .map_err(|_| "cannot verify")?;
         let j: Journal = serde_json::from_slice(&raw).map_err(io)?;
-        if j.task != task {
+        if j.task != task || j.run != run {
             return Err("cannot verify");
         }
         Ok(j)
@@ -292,15 +324,21 @@ impl Store {
                 if id == command && issued <= now && now < expires => {}
             _ => return Err("recovery not authorized"),
         }
-        let (version,snapshot,journal):(i64,Vec<u8>,Vec<u8>)=tx.query_row(
-            "SELECT version,snapshot,journal FROM runs WHERE owner=?1 AND task=?2 AND snapshot IS NOT NULL",
+        let (version,snapshot,journal,run):(i64,Vec<u8>,Vec<u8>,String)=tx.query_row(
+            "SELECT version,snapshot,journal,run FROM runs WHERE owner=?1 AND task=?2 AND snapshot IS NOT NULL",
             params![owner,task],
-            |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))
+            |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))
         ).map_err(io)?;
-        let mut shell: Shell = serde_json::from_slice(&snapshot).map_err(io)?;
+        let (format, required_link, required_adoption, mut shell): Snapshot =
+            serde_json::from_slice(&snapshot).map_err(io)?;
+        let dependencies = associations(&tx, owner, task, &shell.journal().run)?;
+        if format != 1 || dependencies != (required_link, required_adoption) {
+            return Err("missing or changed recovery evidence");
+        }
         shell.verify()?;
         if shell.state().initial().binding != binding
             || shell.journal().task != task
+            || shell.journal().run != run
             || serde_json::to_vec(shell.journal()).map_err(io)? != journal
         {
             return Err("invalid recovery facts");
@@ -310,12 +348,17 @@ impl Store {
         // Fence every pre-crash writer. An outstanding dispatch never gets another start signal.
         tx.execute(
             "UPDATE runs SET version=version+1,snapshot=?3 WHERE owner=?1 AND task=?2",
-            params![owner, task, serde_json::to_vec(&shell).map_err(io)?],
+            params![
+                owner,
+                task,
+                serde_json::to_vec(&(1u8, &dependencies.0, &dependencies.1, &shell)).map_err(io)?
+            ],
         )
         .map_err(io)?;
         tx.commit().map_err(io)?;
         Ok(Run {
             shell,
+            dependencies,
             mode: Mode::Full,
             version: version + 1,
             owner: owner.into(),
@@ -331,7 +374,10 @@ impl Store {
         if run.mode != Mode::Memory {
             let j = next.journal();
             let snapshot = if run.mode == Mode::Full {
-                Some(serde_json::to_vec(&next).map_err(io)?)
+                Some(
+                    serde_json::to_vec(&(1u8, &run.dependencies.0, &run.dependencies.1, &next))
+                        .map_err(io)?,
+                )
             } else {
                 None
             };
@@ -339,14 +385,7 @@ impl Store {
                 .db
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(io)?;
-            let adopted: Option<String> = tx
-                .query_row(
-                    "SELECT proposal FROM adoptions WHERE run=?1",
-                    [&j.run],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(io)?;
+            let adopted = run.dependencies.1.as_ref();
             let fresh = &next.entries()[run.shell.entries().len()..];
             let dispatch = j.attempts.iter().any(|(id, a)| {
                 a.status == duplix_shell::Status::Dispatching
@@ -364,17 +403,17 @@ impl Store {
                     _ => None,
                 })
                 .collect::<Vec<_>>();
+            if dispatch && associations(&tx, &run.owner, &j.task, &j.run)? != run.dependencies {
+                return Err("missing or changed dispatch evidence");
+            }
             if (dispatch && adopted.is_some()) || !judgments.is_empty() {
                 let bytes: Vec<u8> = tx
                     .query_row("SELECT body FROM governance WHERE id=1", [], |r| r.get(0))
                     .map_err(io)?;
                 let registry: Registry = serde_json::from_slice(&bytes).map_err(io)?;
                 if dispatch
-                    && let Some(id) = adopted
-                    && !matches!(
-                        registry.status(&id),
-                        Some(crate::adaptation::ProposalState::Activated(_))
-                    )
+                    && let Some((id, generation)) = adopted
+                    && !registry.permits_adoption(id, *generation, &next.state().initial().binding)
                 {
                     return Err("execution dependency revoked");
                 }

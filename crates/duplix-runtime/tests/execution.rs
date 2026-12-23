@@ -741,3 +741,41 @@ fn recovered_pending_reads_never_reissue_completed_parts() {
             .is_empty()
     );
 }
+
+#[test]
+fn sqlite_write_failure_preserves_claim_and_blocks_start() {
+    for mode in [Mode::Journal, Mode::Full] {
+        let path = std::env::temp_dir().join(format!(
+            "duplix-required-{}-{}.sqlite",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut db = Store::open(&path).unwrap();
+        let mut run = db.create("u", initial(), mode).unwrap();
+        for c in review() {
+            db.update(&mut run, |s| s.submit(c)).unwrap();
+        }
+        db.update(&mut run, |s| s.claim(4)).unwrap();
+        let injector = rusqlite::Connection::open(&path).unwrap();
+        injector.execute_batch("CREATE TRIGGER reject_write BEFORE UPDATE ON runs BEGIN SELECT RAISE(ABORT,'synthetic disk failure'); END;").unwrap();
+        let target = path.with_extension("received");
+        if db.update(&mut run, |s| s.dispatch(4)).is_ok() {
+            send_to_receiver(&target);
+        }
+        assert!(!target.exists());
+        assert_eq!(run.shell().journal().attempts[&4].status, Status::Claimed);
+        assert_eq!(db.inspect("u", "t").unwrap(), *run.shell().journal());
+        injector.execute_batch("DROP TRIGGER reject_write").unwrap();
+        db.update(&mut run, |s| s.dispatch(4)).unwrap();
+        send_to_receiver(&target);
+        assert!(db.update(&mut run, |s| s.dispatch(4)).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "sent\n");
+        drop(injector);
+        drop(db);
+        std::fs::remove_file(target).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+}

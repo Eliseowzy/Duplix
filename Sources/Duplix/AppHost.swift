@@ -318,7 +318,7 @@ import DuplixCore
         inputMonitor.stop()
         model.interrupt()
         RunStore.flush()
-        if let lease = try? DesktopLease() {
+        if !CommandLine.arguments.contains("--panel-test"), let lease = try? DesktopLease() {
             try? ManualAccessibilityController.shared.attach(lease)
             withExtendedLifetime(lease) { ManualAccessibilityController.shared.restoreAll() }
         }

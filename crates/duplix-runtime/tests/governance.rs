@@ -464,3 +464,181 @@ fn fixed_rule_missing_evidence_timeout_and_batch_denominators() {
     assert!(e.valid("b", "original"));
     assert!(e.publish("a", Some(4)).is_err());
 }
+
+fn test_path(name: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!(
+        "duplix-{}-{}-{}.sqlite",
+        std::process::id(),
+        name,
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ))
+}
+
+#[test]
+fn activation_checkpoint_worker() {
+    let Some(path) = std::env::var_os("DUPLIX_ACTIVATION_DB") else {
+        return;
+    };
+    let stage = std::env::var("DUPLIX_ACTIVATION_STAGE").unwrap();
+    let mut db = Store::open(path).unwrap();
+    db.transact(|r| {
+        assert_eq!(r.activate("p2")?, 2);
+        if stage == "inside" {
+            std::process::exit(77)
+        }
+        Ok(())
+    })
+    .unwrap();
+    if stage == "rollback" {
+        db.transact(|r| {
+            change(r, "back", "desktop", 1, "v1");
+            assert_eq!(r.activate("back")?, 3);
+            Ok(())
+        })
+        .unwrap()
+    }
+    std::process::exit(77)
+}
+
+#[test]
+fn interrupted_activation_and_two_process_admission_orders() {
+    for stage in ["inside", "after", "rollback"] {
+        let path = test_path(stage);
+        let mut db = Store::open(&path).unwrap();
+        let a = db
+            .transact(|r| {
+                change(r, "p1", "desktop", 1, "v1");
+                r.activate("p1")?;
+                change(r, "p2", "desktop", 1, "v2");
+                Ok(r.resolve(&["desktop"])?.clone())
+            })
+            .unwrap();
+        db.create_bound("u", run("first", "v1"), Mode::Full, &["desktop"], &a)
+            .unwrap();
+        let code = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "activation_checkpoint_worker"])
+            .env("DUPLIX_ACTIVATION_DB", &path)
+            .env("DUPLIX_ACTIVATION_STAGE", stage)
+            .status()
+            .unwrap()
+            .code();
+        assert_eq!(code, Some(77));
+        let mut restart = Store::open(&path).unwrap();
+        let (binding, generation) = restart
+            .transact(|r| {
+                if stage == "inside" {
+                    assert_eq!(r.generation(), 1);
+                    assert_eq!(r.status("p2"), Some(ProposalState::Prepared));
+                } else {
+                    assert_eq!(r.status("p2"), Some(ProposalState::Activated(2)));
+                }
+                assert_eq!(r.activate("p2")?, 2);
+                assert_eq!(r.activate("p1")?, 1);
+                assert_eq!(r.generation(), if stage == "rollback" { 3 } else { 2 });
+                Ok((r.resolve(&["desktop"])?.clone(), r.generation()))
+            })
+            .unwrap();
+        if stage != "rollback" {
+            assert!(
+                db.create_bound("u", run("second", "v1"), Mode::Full, &["desktop"], &a)
+                    .is_err()
+            );
+            assert!(db.adoption("u", "second").is_err());
+        }
+        db.create_bound(
+            "u",
+            run("second", &binding.id),
+            Mode::Full,
+            &["desktop"],
+            &binding,
+        )
+        .unwrap();
+        assert_eq!(restart.adoption("u", "first").unwrap(), ("p1".into(), 1));
+        let proposal = if stage == "rollback" { "back" } else { "p2" };
+        assert_eq!(
+            restart.adoption("u", "second").unwrap(),
+            (proposal.into(), generation as i64)
+        );
+        assert_eq!(
+            restart
+                .resume("u", "first", "v1")
+                .unwrap()
+                .shell()
+                .state()
+                .initial()
+                .binding,
+            "v1"
+        );
+        drop(restart);
+        drop(db);
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn deletion_of_adoption_or_link_never_silently_weakens_recovery() {
+    use duplix_runtime::storage::Retention;
+    for table in ["adoptions", "links"] {
+        let path = test_path(table);
+        let mut db = Store::open(&path).unwrap();
+        let mut active = if table == "adoptions" {
+            let binding = db
+                .transact(|r| {
+                    change(r, "p1", "desktop", 1, "v1");
+                    r.activate("p1")?;
+                    Ok(r.resolve(&["desktop"])?.clone())
+                })
+                .unwrap();
+            db.create_bound("u", run("first", "v1"), Mode::Full, &["desktop"], &binding)
+                .unwrap()
+        } else {
+            db.retain(
+                "u",
+                run("first", "v1"),
+                Mode::Full,
+                Retention {
+                    command: "c",
+                    issued: 1,
+                    expires: 500,
+                },
+            )
+            .unwrap()
+        };
+        for c in [
+            command(0, Event::Start),
+            command(
+                1,
+                Event::Tools {
+                    calls: vec![duplix_runtime::shell::Call {
+                        id: "a".into(),
+                        name: "type".into(),
+                        arguments: serde_json::json!({"text":"test"}),
+                    }],
+                    superseded: false,
+                },
+            ),
+            command(2, Event::Reviewed { required: false }),
+        ] {
+            db.update(&mut active, |s| s.submit(c)).unwrap();
+        }
+        db.update(&mut active, |s| s.claim(3)).unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(&format!("DELETE FROM {table}"), [])
+            .unwrap();
+        assert!(db.update(&mut active, |s| s.dispatch(3)).is_err());
+        assert!(!active.shell().journal().unsafe_to_repeat());
+        assert!(db.resume("u", "first", "v1").is_err());
+        assert!(db.recover("u", "first", "v1", Some(("c", 7))).is_err());
+        assert!(db.inspect("u", "first").is_ok());
+        db.update(&mut active, |s| s.submit(command(3, Event::Cancel)))
+            .unwrap();
+        db.create("u", run("independent", "v1"), Mode::Full)
+            .unwrap();
+        drop(db);
+        std::fs::remove_file(path).unwrap();
+    }
+}

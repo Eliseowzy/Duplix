@@ -88,6 +88,17 @@ impl Registry {
             None => ProposalState::Prepared,
         })
     }
+    pub(crate) fn permits_adoption(&self, id: &str, generation: i64, binding: &str) -> bool {
+        let Ok(generation) = u64::try_from(generation) else {
+            return false;
+        };
+        generation <= self.generation
+            && self
+                .proposals
+                .get(id)
+                .is_some_and(|p| p.binding.id == binding)
+            && matches!(self.status(id), Some(ProposalState::Activated(at)) if at <= generation)
+    }
     pub fn generation(&self) -> u64 {
         self.generation
     }
