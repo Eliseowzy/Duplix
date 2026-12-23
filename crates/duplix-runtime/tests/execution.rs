@@ -818,3 +818,288 @@ fn unknown_storage_version_is_read_only_and_missing_ownership_is_not_inferred() 
     assert_eq!(std::fs::read(&path).unwrap(), before);
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn continuity_worker() {
+    let Some(path) = std::env::var_os("DUPLIX_CONTINUITY_DB") else {
+        return;
+    };
+    let path = std::path::Path::new(&path);
+    let target = path.with_extension("received");
+    let point = std::env::var("DUPLIX_CONTINUITY_STAGE").unwrap();
+    if point == "memory" {
+        let mut s = prepared();
+        s.claim(4).unwrap();
+        s.dispatch(4).unwrap();
+        send_to_receiver(&target);
+        std::process::exit(78);
+    }
+    let mut db = Store::open(path).unwrap();
+    if point == "authorized" {
+        let mut run = db.create("u", initial(), Mode::Full).unwrap();
+        for c in review() {
+            db.update(&mut run, |s| s.submit(c)).unwrap();
+        }
+        std::process::exit(78)
+    }
+    let mut run = db.resume("u", "t", "v1").unwrap();
+    if point == "received" {
+        assert_eq!(run.shell().state().revision(), 4);
+        assert!(!target.exists());
+        // A pre-crash confirmation cannot authorize a new attempt.
+        for c in [
+            command(4, Event::Recheck),
+            command(5, Event::Reviewed { required: true }),
+            command(6, Event::Decision { approved: true }),
+        ] {
+            db.update(&mut run, |s| s.submit(c)).unwrap();
+        }
+        db.update(&mut run, |s| s.claim(7)).unwrap();
+        db.update(&mut run, |s| s.dispatch(7)).unwrap();
+        send_to_receiver(&target);
+        let mut receipt = command(
+            7,
+            Event::Result {
+                status: Receipt::Reviewed,
+                message: "confirmed".into(),
+                impact: Some(Impact {
+                    known: 1,
+                    uncertain: 0,
+                    remaining: 0,
+                }),
+            },
+        );
+        receipt.attempt = Some(7);
+        db.update(&mut run, |s| s.submit(receipt)).unwrap();
+        std::process::exit(78)
+    }
+    panic!("unknown point")
+}
+
+#[test]
+fn two_successive_restarts_and_memory_only_loss() {
+    for memory in [true, false] {
+        let path = std::env::temp_dir().join(format!(
+            "duplix-double-{}-{}.sqlite",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let target = path.with_extension("received");
+        let interrupt = |stage: &str| {
+            let code = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "continuity_worker"])
+                .env("DUPLIX_CONTINUITY_DB", &path)
+                .env("DUPLIX_CONTINUITY_STAGE", stage)
+                .status()
+                .unwrap()
+                .code();
+            assert_eq!(code, Some(78));
+        };
+        if memory {
+            interrupt("memory");
+            assert!(!path.exists());
+            assert!(Store::inspect_file(&path, "u", "t").is_err());
+            assert!(!path.exists());
+            let mut replacement = Shell::new(initial()).unwrap();
+            assert!(replacement.dispatch(4).is_err());
+            assert!(replacement.submit(review().pop().unwrap()).is_err());
+            assert_eq!(replacement.state().revision(), 0);
+        } else {
+            interrupt("authorized");
+            assert!(!target.exists());
+            interrupt("received");
+            let mut db = Store::open(&path).unwrap();
+            let mut run = db.resume("u", "t", "v1").unwrap();
+            assert_eq!(run.shell().state().revision(), 8);
+            assert_eq!(run.shell().journal().attempts[&7].status, Status::Completed);
+            assert!(db.update(&mut run, |s| s.dispatch(7)).is_err());
+            assert!(db.update(&mut run, |s| s.dispatch(4)).is_err());
+            db.update(&mut run, |s| s.submit(command(8, Event::Cancel)))
+                .unwrap();
+            db.update(&mut run, |s| s.submit(command(9, Event::Cleaned)))
+                .unwrap();
+            assert_eq!(run.shell().state().phase(), &Phase::Terminal);
+            drop(db);
+            std::fs::remove_file(path).unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "sent\n");
+        eprintln!("memory_only={memory} recipient=1 old_redispatch=0");
+        std::fs::remove_file(target).unwrap();
+    }
+}
+
+#[test]
+fn clock_discontinuities_and_duplicate_time_across_wait_states() {
+    for waiting in ["model", "question", "confirm"] {
+        let mut db = Store::open(":memory:").unwrap();
+        let mut run = db
+            .retain(
+                "u",
+                initial(),
+                Mode::Full,
+                Retention {
+                    command: "consent",
+                    issued: 100,
+                    expires: 200,
+                },
+            )
+            .unwrap();
+        db.update(&mut run, |s| s.submit(command(0, Event::Start)))
+            .unwrap();
+        let next = match waiting {
+            "question" => {
+                let ask = Call {
+                    id: "q".into(),
+                    name: "ask_user".into(),
+                    arguments: json!({"question":"which?"}),
+                };
+                db.update(&mut run, |s| {
+                    s.submit(command(
+                        1,
+                        Event::Tools {
+                            calls: vec![ask],
+                            superseded: false,
+                        },
+                    ))
+                })
+                .unwrap();
+                command(
+                    2,
+                    Event::Result {
+                        status: Receipt::Performed,
+                        message: "reply".into(),
+                        impact: None,
+                    },
+                )
+            }
+            "confirm" => {
+                for c in review().into_iter().skip(1).take(2) {
+                    db.update(&mut run, |s| s.submit(c)).unwrap();
+                }
+                command(3, Event::Decision { approved: true })
+            }
+            _ => command(
+                1,
+                Event::Reads {
+                    queries: vec!["a".into()],
+                },
+            ),
+        };
+        let left = run.shell().state().remaining_ms();
+        for clock in [99, 200, i64::MAX] {
+            assert!(
+                db.recover("u", "t", "v1", Some(("consent", clock)))
+                    .is_err()
+            );
+        }
+        let mut restored = db.recover("u", "t", "v1", Some(("consent", 190))).unwrap();
+        assert_eq!(restored.shell().state().remaining_ms(), left);
+        let mut elapsed = next;
+        elapsed.input.elapsed_ms = 120_000;
+        db.update(&mut restored, |s| s.submit(elapsed.clone()))
+            .unwrap();
+        assert!(
+            db.update(&mut restored, |s| s.submit(elapsed.clone()))
+                .unwrap()
+                .duplicate
+        );
+        let after = restored.shell().state().remaining_ms();
+        assert_eq!(after, if waiting == "model" { 0 } else { left });
+        let again = db.recover("u", "t", "v1", Some(("consent", 150))).unwrap();
+        assert_eq!(again.shell().state().remaining_ms(), after);
+        if waiting == "model" {
+            assert_eq!(again.shell().state().phase(), &Phase::Cleaning);
+        }
+    }
+}
+
+#[test]
+fn second_authorized_client_must_reconcile_before_new_run() {
+    for point in ["journal-after", "journal-no-start"] {
+        let path = std::env::temp_dir().join(format!(
+            "duplix-retry-{}-{}.sqlite",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let target = path.with_extension("received");
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "checkpoint_worker"])
+            .env("DUPLIX_CHECKPOINT", &path)
+            .env("DUPLIX_POINT", point)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(74));
+        let mut first = Store::open(&path).unwrap();
+        let mut next = Store::open(&path).unwrap();
+        let prior = first.lookup("u", "t", Some("intent"), 12).unwrap();
+        assert!(prior.unsafe_to_repeat());
+        assert_eq!(prior, next.lookup("u", "t", None, 15).unwrap());
+        assert!(next.lookup("other", "t", Some("intent"), 15).is_err());
+        let retry = |client: &mut Store, who: &str, time| {
+            client.retry_journal(
+                who,
+                "r",
+                Initial {
+                    run: "new".into(),
+                    ..initial()
+                },
+                Retention {
+                    command: "new-intent",
+                    issued: time,
+                    expires: 150,
+                },
+            )
+        };
+        assert!(retry(&mut next, "u", 16).is_err());
+        let sent = u32::from(target.exists());
+        first
+            .settle_log(
+                "u",
+                "t",
+                "r",
+                4,
+                Impact {
+                    known: sent,
+                    uncertain: 0,
+                    remaining: 1 - sent,
+                },
+                17,
+            )
+            .unwrap();
+        assert!(retry(&mut next, "other", 18).is_err());
+        assert!(retry(&mut next, "u", 101).is_err());
+        if sent == 0 {
+            let mut fresh = retry(&mut next, "u", 18).unwrap();
+            assert_eq!(fresh.shell().state().revision(), 0);
+            assert!(!fresh.shell().journal().unsafe_to_repeat());
+            assert!(next.update(&mut fresh, |s| s.dispatch(4)).is_err());
+            assert!(retry(&mut first, "u", 19).is_err());
+            for c in review() {
+                next.update(&mut fresh, |s| s.submit(c)).unwrap();
+            }
+            next.update(&mut fresh, |s| s.claim(4)).unwrap();
+            next.update(&mut fresh, |s| s.dispatch(4)).unwrap();
+            send_to_receiver(&target);
+            assert_eq!(first.lookup("u", "t", None, 20).unwrap().run, "new");
+            assert_eq!(first.lookup("u", "t", Some("intent"), 20).unwrap().run, "r");
+            assert!(first.lookup("u", "t", Some("intent"), 100).is_err());
+        } else {
+            assert!(retry(&mut next, "u", 18).is_err());
+        }
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "sent\n");
+        first.erase("u", "t").unwrap();
+        for cmd in ["intent", "new-intent"] {
+            assert!(next.lookup("u", "t", Some(cmd), 21).is_err());
+        }
+        drop(first);
+        drop(next);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(target).unwrap();
+    }
+}

@@ -198,10 +198,35 @@ mod tests {
         let slot = HOSTS.lock().unwrap()[&handle].clone();
         let lock = slot.host.lock().unwrap();
         let view = json!({"op":"host","version":1,"handle":handle,"command":{"op":"view"}});
+        struct Borrow {
+            data: Vec<u8>,
+            releases: Arc<AtomicUsize>,
+        }
+        impl Drop for Borrow {
+            fn drop(&mut self) {
+                self.releases.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        let releases = Arc::new(AtomicUsize::new(0));
+        let mut bytes = serde_json::to_vec(&json!({"op":"runtime","request":view})).unwrap();
+        bytes.resize(360_000, b' ');
+        let shared = Arc::new(Borrow {
+            data: bytes,
+            releases: releases.clone(),
+        });
         let waiters: Vec<_> = (0..MAX_WAITERS)
             .map(|_| {
-                let cmd = view.clone();
-                thread::spawn(move || send(cmd))
+                let borrowed = shared.clone();
+                thread::spawn(move || {
+                    // SAFETY: Arc retains the immutable input through the synchronous FFI call.
+                    let reply = unsafe {
+                        crate::duplix_request(borrowed.data.as_ptr(), borrowed.data.len())
+                    };
+                    let empty = reply.data.is_null();
+                    // SAFETY: unmodified reply, consumed once.
+                    unsafe { crate::duplix_free(reply) };
+                    empty
+                })
             })
             .collect();
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -210,6 +235,8 @@ mod tests {
             thread::yield_now()
         }
         assert!(send(view.clone()).is_none());
+        drop(shared);
+        assert_eq!(releases.load(Ordering::Acquire), 0);
         let closing =
             thread::spawn(move || send(json!({"op":"close","handle":handle,"version":1})));
         while !slot.closing.load(Ordering::Acquire) {
@@ -219,8 +246,9 @@ mod tests {
         assert!(send(open.clone()).is_none());
         drop(lock);
         for waiter in waiters {
-            assert!(waiter.join().unwrap().is_none())
+            assert!(waiter.join().unwrap())
         }
+        assert_eq!(releases.load(Ordering::Acquire), 1);
         assert!(closing.join().unwrap().is_some());
         let fresh = send(open).unwrap();
         assert_ne!(fresh["handle"], handle);

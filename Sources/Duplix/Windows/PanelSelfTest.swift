@@ -3,6 +3,9 @@ import DuplixCore
 
 extension Host {
     func runPanelSelfTest() {
+        // A background runner can exercise the panel responder directly.
+        // Keep the default end-to-end application shortcut check separate.
+        let windowOnly = CommandLine.arguments.contains("--window-events")
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
             guard self.panel.isVisible, self.panel.frame.height == 58, self.panel.contentView?.frame.width ?? 0 >= 360 else {
                 let frame = self.panel.frame
@@ -43,10 +46,26 @@ extension Host {
                   let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
                                                timestamp: 0, windowNumber: self.panel.windowNumber, context: nil,
                                                characters: "a", charactersIgnoringModifiers: "a", isARepeat: false, keyCode: 0) else { exit(3) }
+            self.panel.makeKey()
+            guard windowOnly || (self.panel.isKeyWindow && NSApp.keyWindow === self.panel) else {
+                let diagnostic = "No key panel (appActive=\(NSApp.isActive), key=\(self.panel.isKeyWindow), allowKey=\(self.panel.allowKey))\n"
+                FileHandle.standardError.write(Data(diagnostic.utf8))
+                exit(21)
+            }
             editor.insertText("打开 Duplix", replacementRange: editor.selectedRange())
-            NSApp.sendEvent(event)
-            editor.insertText("替换", replacementRange: editor.selectedRange())
-            guard editor.string == "替换" else { exit(4) }
+            if windowOnly {
+                guard self.panel.performKeyEquivalent(with: event) else { exit(23) }
+                FileHandle.standardOutput.write(Data("Window responder only, application delivery untested\n".utf8))
+            } else { NSApp.sendEvent(event) }
+            let selection = editor.selectedRange()
+            guard selection.location == 0, selection.length == editor.string.utf16.count,
+                  selection.length > 0 else {
+                let message = "Select all failed (active=\(NSApp.isActive), length=\(editor.string.utf16.count), selected=\(selection.length))\n"
+                FileHandle.standardError.write(Data(message.utf8))
+                exit(4)
+            }
+            editor.insertText("替换", replacementRange: selection)
+            guard editor.string == "替换" else { exit(22) }
             self.model.busy = true
             self.yieldFocus()
             guard !self.panel.allowKey, !self.panel.isKeyWindow, self.panel.isVisible else { exit(16) }

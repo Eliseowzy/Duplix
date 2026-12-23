@@ -83,10 +83,19 @@ private struct PairedPanel: View {
     }
 
     static func main() {
+        if CommandLine.arguments.count == 4, CommandLine.arguments[1] == "--retry-probe",
+           let port = UInt16(CommandLine.arguments[2]) {
+            Task { await retry(port: port, mode: CommandLine.arguments[3]) }
+            dispatchMain()
+        }
         if CommandLine.arguments.count == 4, CommandLine.arguments[1] == "--recovery-probe" {
-            do { try RecoveryProbe.run(CommandLine.arguments[2], directory: URL(fileURLWithPath: CommandLine.arguments[3])) }
-            catch { exit(72) }
-            return
+            Task {
+                do {
+                    try await RecoveryProbe.run(CommandLine.arguments[2], directory: URL(fileURLWithPath: CommandLine.arguments[3]))
+                    exit(0)
+                } catch { exit(72) }
+            }
+            dispatchMain()
         }
         if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--lease-test" {
             leaseProbe(URL(fileURLWithPath: CommandLine.arguments[2]))
@@ -95,6 +104,25 @@ private struct PairedPanel: View {
         let gui = ProcessInfo.processInfo.environment["DUPLIX_SIMULATION_UI"] == "1"
         Task { await serve(gui: gui); exit(0) }
         if gui { NSApplication.shared.run() } else { dispatchMain() }
+    }
+
+    static func retry(port: UInt16, mode: String) async {
+        let profile = Profile(service: .openAICompatible, model: "synthetic",
+                              baseURL: "http://127.0.0.1:\(port)/v1", compatibleAPI: .responses)
+        let desktop = VirtualDesktop()
+        guard let conversation = try? HTTPConversation(profile: profile, key: "test-only") else { exit(2) }
+        let op = Operator(conversation: conversation, hands: desktop, eyes: desktop,
+                          seconds: mode == "empty" ? 1 : 8,
+                          turnTimeout: mode == "late" ? .milliseconds(250) : .seconds(5))
+        let work = Task { try await op.run(.text("synthetic")) }
+        if mode == "cancel" {
+            try? await Task.sleep(for: .milliseconds(500))
+            work.cancel()
+        }
+        let outcome = try? await work.value
+        conversation.close()
+        emit(["completed": outcome != nil, "writes": desktop.writes])
+        exit(0)
     }
 
     static func leaseProbe(_ root: URL) {

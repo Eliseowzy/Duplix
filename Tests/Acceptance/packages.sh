@@ -9,14 +9,15 @@ echo "validation directory $work"
 package() {
     local app="$1" name="$2"
     local zip="$out/$name.zip"
-    if [[ -e "$zip" ]]; then echo "Retaining existing $zip"; return 1; fi
-    ditto -c -k --keepParent "$app" "$zip"
+    if [[ ! -e "$zip" ]]; then ditto -c -k --keepParent "$app" "$zip"; fi
     ditto -x -k "$zip" "$work/$name"
     local copy="$work/$name/Duplix.app"
     codesign --verify --strict "$copy"
     cmp "$copy/Contents/Resources/LICENSE" LICENSE
     cmp "$app/Contents/MacOS/Duplix" "$copy/Contents/MacOS/Duplix"
-    lipo -verify_arch arm64 x86_64 "$copy/Contents/MacOS/Duplix"
+    local cpus
+    cpus="$(lipo -archs "$copy/Contents/MacOS/Duplix")"
+    [[ "$cpus" == "arm64 x86_64" || "$cpus" == "x86_64 arm64" ]]
     echo "$name strict signature, arm64+x86_64, license, extraction PASS"
     (cd "$out"; shasum -a 256 "$name.zip")
 }

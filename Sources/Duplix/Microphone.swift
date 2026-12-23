@@ -59,7 +59,13 @@ private final class Samples: @unchecked Sendable {
     }
 }
 
-@MainActor final class Microphone {
+@MainActor protocol AudioCapture: AnyObject {
+    var ended: Bool { get }
+    func start(rate: Double, automatic: Bool) throws
+    @discardableResult func stop() -> Data?
+}
+
+@MainActor final class Microphone: AudioCapture {
     private var engine: AVAudioEngine?
     private var samples: Samples?
     var ended: Bool { samples?.ended == true }

@@ -54,6 +54,19 @@ pub struct Run {
     mode: Mode,
     owner: String,
 }
+fn prevent_reuse(db: &Connection, owner: &str, run: &str, command: Option<&str>) -> Result<()> {
+    let used: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM past_journals WHERE run=?1 OR (owner=?2 AND command=?3))",
+            params![run, owner, command],
+            |r| r.get(0),
+        )
+        .map_err(io)?;
+    if used {
+        return Err("retired identity");
+    }
+    Ok(())
+}
 fn io<T>(_: T) -> &'static str {
     "storage failure"
 }
@@ -97,6 +110,8 @@ impl Store {
  version INTEGER NOT NULL,journal BLOB NOT NULL,snapshot BLOB,PRIMARY KEY(owner,task),UNIQUE(run));
  CREATE TABLE IF NOT EXISTS links(owner TEXT NOT NULL,task TEXT NOT NULL,command TEXT NOT NULL,
  issued INTEGER NOT NULL,expires INTEGER NOT NULL, PRIMARY KEY(owner,task), UNIQUE(owner,command));
+ CREATE TABLE IF NOT EXISTS past_journals(owner TEXT NOT NULL,task TEXT NOT NULL,run TEXT PRIMARY KEY,
+ command TEXT NOT NULL, issued INTEGER NOT NULL, expires INTEGER NOT NULL,journal BLOB NOT NULL,UNIQUE(owner,command));
  CREATE TABLE IF NOT EXISTS adoptions(run TEXT PRIMARY KEY,proposal TEXT NOT NULL,generation INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS governance(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL,body BLOB NOT NULL);").map_err(io)?;
         if format == 0 {
@@ -158,6 +173,12 @@ impl Store {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(io)?;
+        prevent_reuse(
+            &tx,
+            owner,
+            &initial.run,
+            retention.as_ref().map(|r| r.command),
+        )?;
         if let Some((scopes, expected)) = adopt {
             let bytes: Vec<u8> = tx
                 .query_row("SELECT body FROM governance WHERE id=1", [], |r| r.get(0))
@@ -253,7 +274,9 @@ impl Store {
             .db
             .query_row(
                 "SELECT run,journal FROM runs JOIN links USING(owner,task)
-          WHERE owner=?1 AND task=?2 AND (?3 IS NULL OR command=?3) AND issued<=?4 AND ?4<expires",
+          WHERE owner=?1 AND task=?2 AND (?3 IS NULL OR command=?3) AND issued<=?4 AND ?4<expires
+          UNION ALL SELECT run,journal FROM past_journals
+          WHERE owner=?1 AND task=?2 AND command=?3 AND issued<=?4 AND ?4<expires",
                 params![owner, task, original, now],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -263,6 +286,91 @@ impl Store {
             return Err("cannot verify");
         }
         Ok(j)
+    }
+    /// A new command may replace a journal-only writer only after a positive
+    /// external non-execution receipt. Keep the old command queryable. The new
+    /// Shell has no pending work, permits, approvals or events from its predecessor.
+    pub fn retry_journal(
+        &mut self,
+        owner: &str,
+        previous: &str,
+        initial: Initial,
+        retention: Retention<'_>,
+    ) -> Result<Run> {
+        if owner.is_empty()
+            || previous.is_empty()
+            || previous == initial.run
+            || retention.command.is_empty()
+            || retention.issued < 0
+            || retention.issued >= retention.expires
+        {
+            return Err("invalid retry identity");
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(io)?;
+        prevent_reuse(&tx, owner, &initial.run, Some(retention.command))?;
+        let raw: Vec<u8> = tx
+            .query_row(
+                "SELECT journal FROM runs JOIN links USING(owner,task)
+             WHERE owner=?1 AND task=?2 AND run=?3 AND snapshot IS NULL AND command<>?4
+             AND issued<=?5 AND ?5<expires AND NOT EXISTS(SELECT 1 FROM adoptions WHERE run=?3)",
+                params![
+                    owner,
+                    initial.task,
+                    previous,
+                    retention.command,
+                    retention.issued
+                ],
+                |r| r.get(0),
+            )
+            .map_err(|_| "cannot verify")?;
+        let prior: Journal = serde_json::from_slice(&raw).map_err(io)?;
+        if prior.task!=initial.task || prior.run!=previous || prior.attempts.is_empty()
+            || prior.attempts.values().any(|a| a.status!=duplix_shell::Status::NotExecuted
+                || !matches!(&a.impact, Some(i) if i.known==0 && i.uncertain==0 && i.remaining>0)){
+            return Err("external effect not cleared");
+        }
+        let shell = Shell::new(initial)?;
+        let j = shell.journal();
+        let archived = tx
+            .execute(
+                "INSERT INTO past_journals SELECT owner,task,run,command,issued,expires,journal
+            FROM runs JOIN links USING(owner,task) WHERE owner=?1 AND task=?2 AND run=?3",
+                params![owner, j.task, previous],
+            )
+            .map_err(io)?;
+        let linked = tx
+            .execute(
+                "UPDATE links SET command=?3,issued=?4,expires=?5 WHERE owner=?1 AND task=?2",
+                params![
+                    owner,
+                    j.task,
+                    retention.command,
+                    retention.issued,
+                    retention.expires
+                ],
+            )
+            .map_err(io)?;
+        let replaced = tx
+            .execute(
+                "UPDATE runs SET run=?3,version=0,journal=?4 WHERE owner=?1 AND run=?2",
+                params![owner, previous, j.run, serde_json::to_vec(j).map_err(io)?],
+            )
+            .map_err(io)?;
+        if (archived, linked, replaced) != (1, 1, 1) {
+            return Err("retry conflict");
+        }
+        let dependencies = associations(&tx, owner, &j.task, &j.run)?;
+        tx.commit().map_err(io)?;
+        Ok(Run {
+            dependencies,
+            shell,
+            version: 0,
+            mode: Mode::Journal,
+            owner: owner.into(),
+        })
     }
     /// Reconciliation is deliberately separate from reopening a full Run.
     pub fn settle_log(
@@ -452,6 +560,11 @@ impl Store {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(io)?;
+        tx.execute(
+            "DELETE FROM past_journals WHERE owner=?1 AND task=?2",
+            params![owner, task],
+        )
+        .map_err(io)?;
         tx.execute(
             "DELETE FROM adoptions WHERE run IN (SELECT run FROM runs WHERE owner=?1 AND task=?2)",
             params![owner, task],

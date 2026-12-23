@@ -96,7 +96,8 @@ import DuplixCore
 
     let interruption = InputInterruption()
     let sharedPointer = SharedPointerState()
-    private let mic = Microphone()
+    private let mic: any AudioCapture
+    private let recordingLimit: Duration
     private let speaker = AVSpeechSynthesizer()
     private let connect: @MainActor (Profile, String?) throws -> Conversation
     private let hands: Hands
@@ -120,7 +121,10 @@ import DuplixCore
          },
          hands: Hands? = nil, eyes: Eyes? = nil, consentStore: UserDefaults = .standard,
          loadSettings: Bool = true,
+         microphone: (any AudioCapture)? = nil, recordingLimit: Duration = .seconds(30),
          permitted: @escaping () -> Bool = { AXIsProcessTrusted() && CGPreflightScreenCaptureAccess() }) {
+        self.mic = microphone ?? Microphone()
+        self.recordingLimit = recordingLimit
         self.connect = connect
         self.consentStore = consentStore
         let sharedAccessibility = AccessibilityContext()
@@ -541,7 +545,7 @@ import DuplixCore
                 recording = true
                 if !steering { status = automatic ? "正在听 · 说完自动发送" : "正在录音" }
                 micTimeout = Task {
-                    try? await Task.sleep(for: .seconds(30))
+                    try? await Task.sleep(for: recordingLimit)
                     if !Task.isCancelled && recording {
                         if steering { interrupt("补充录音超时，任务已停止") }
                         else { mic.stop(); recording = false }

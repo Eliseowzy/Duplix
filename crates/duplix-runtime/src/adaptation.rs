@@ -44,6 +44,8 @@ pub struct Registry {
     imported_minutes: Option<u32>,
     proposals: BTreeMap<String, Proposal>,
     grants: BTreeMap<String, String>,
+    #[serde(default)]
+    grant_windows: BTreeMap<String, (i64, i64)>,
     revoked: BTreeSet<String>,
     disabled: BTreeSet<String>,
     #[serde(default)]
@@ -138,6 +140,21 @@ impl Registry {
         self.grants.insert(id.into(), actor.into());
         Ok(())
     }
+    /// Times come from the trusted adoption adapter, never the proposal.
+    pub fn approve_window(
+        &mut self,
+        id: &str,
+        actor: &str,
+        issued: i64,
+        expires: i64,
+    ) -> Result<()> {
+        if issued < 0 || issued >= expires {
+            return Err("invalid grant window");
+        }
+        self.approve(id, actor)?;
+        self.grant_windows.insert(id.into(), (issued, expires));
+        Ok(())
+    }
     pub fn revoke(&mut self, id: &str) {
         self.revoked.insert(id.into());
     }
@@ -145,8 +162,16 @@ impl Registry {
         self.disabled.insert(credential.into());
     }
     pub fn activate(&mut self, id: &str) -> Result<u64> {
+        self.activate_at(id, None)
+    }
+    pub fn activate_at(&mut self, id: &str, now: Option<i64>) -> Result<u64> {
         if let Some(old) = self.history.get(id) {
             return Ok(*old);
+        }
+        if let Some(&(issued, expires)) = self.grant_windows.get(id)
+            && !now.is_some_and(|t| issued <= t && t < expires)
+        {
+            return Err("grant expired or time unknown");
         }
         let p = self.proposals.get(id).ok_or("unknown proposal")?;
         if self.revoked.contains(id)

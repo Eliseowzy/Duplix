@@ -17,9 +17,13 @@ import DuplixCore
     var errors = [Int: Failure]()
     var delay: Duration?
     var setupDelay: Duration?
+    var onSend: ((Int) async throws -> Void)?
     private var waiter: CheckedContinuation<Void, Error>?
     init(profile: Profile = Profile(service: .qwen)) { self.wire = Wire(profile) }
-    func send(_ events: [Object]) async throws { sent.append(events) }
+    func send(_ events: [Object]) async throws {
+        sent.append(events)
+        try await onSend?(sent.count)
+    }
     func setup(_ prompt: String, tools: [Object]) async throws {
         instructions = prompt
         offered = tools.compactMap { $0["name"] as? String }
@@ -1690,4 +1694,59 @@ private final class RejectedRequestProtocol: URLProtocol, @unchecked Sendable {
     #expect(effects.isEmpty)
     click(b, process, approved: "new target")
     #expect(effects == ["new target"])
+}
+
+@MainActor private final class CapturedVoice: AudioCapture {
+    var ended = false
+    var started = false
+    var empty = false
+    func start(rate: Double, automatic: Bool) throws { started = true }
+    func stop() -> Data? {
+        defer { started = false }
+        return started && !empty ? Data(repeating: 1, count: 6400) : nil
+    }
+}
+
+@Test @MainActor func recordingAndInterpretationKeepTheOldBatchStopped() async throws {
+    for stage in ["empty", "timeout", "ended", "upload", "interpret"] {
+        let audio = CapturedVoice(), live = Live(), hands = FakeHands()
+        let profile = Profile(service: .qwen)
+        live.delay = .milliseconds(85)
+        live.queue = [tools(("type", ["text":"send"])),tools(("finish_task", ["message":"replanned"]))]
+        let assistant = Assistant(connect: { _, _ in live }, hands: hands, eyes: FakeEyes(),
+                                  consentStore: testConsent(profile), loadSettings: false, microphone: audio,
+                                  recordingLimit: stage == "timeout" ? .milliseconds(150) : .seconds(5), permitted: { true })
+        assistant.profile = profile
+        assistant.historyEnabled = { false }
+        assistant.requestMicrophone = { true }
+        assistant.start(.text("synthetic"))
+        try await waitFor { live.sentReads == 1 }
+        assistant.beginVoice()
+        try await waitFor { assistant.recording }
+        let id = assistant.executionID
+        let board = ReviewBoard()
+        let card = try board.open(ReviewArchive(repositories: ["u"], since: 0, through: 1, records: [:]))
+        try await Task.sleep(for: .milliseconds(110))
+        #expect(hands.actions.isEmpty && board.selected == card.id)
+        switch stage {
+        case "timeout": break
+        case "empty": audio.empty = true; assistant.endVoice()
+        case "ended": assistant.interrupt(); assistant.endVoice()
+        case "upload":
+            live.onSend = { if $0 > 1 { try await Task.sleep(for: .seconds(2)) } }
+            assistant.endVoice()
+            try await waitFor { live.sent.count >= 2 }
+            assistant.interrupt()
+        default:
+            assistant.endVoice()
+            assistant.endVoice()
+            try await waitFor { live.sentReads == 2 }
+            #expect(hands.actions.isEmpty)
+        }
+        try await waitFor { !assistant.busy && assistant.closing == nil }
+        #expect(assistant.executionID == id && hands.actions.isEmpty && !audio.started)
+        if stage == "interpret" { #expect(assistant.answer == "replanned") }
+        else { #expect(assistant.answer.isEmpty) }
+        board.close()
+    }
 }

@@ -4,7 +4,7 @@ import DuplixCore
 /// Uses only the test's private directory and in-process substitutes for
 /// target identity and AX values. Each invocation has a fresh desktop lease.
 @MainActor enum RecoveryProbe {
-    static func run(_ stage: String, directory root: URL) throws {
+    static func run(_ stage: String, directory root: URL) async throws {
         let lease = try DesktopLease(directory: root, peers: {})
         defer { withExtendedLifetime(lease) {} }
         let intent = root.appending(path: "intent.json")
@@ -14,7 +14,32 @@ import DuplixCore
         let task = UUID(uuidString: "1434EFCB-32CC-4011-8910-D1229B275CBF")!
         let run = UUID(uuidString: "ECDBB086-5B88-41F0-A72B-A5D39113DF8D")!
         let store = ActionLogs(root: root.appending(path: "recovery"))
+        let history = RunStore(root: root.appending(path: "history"))
+        let journal = ActionLogs(root: root.appending(path: "journal"))
         switch stage {
+        case "retire-history":
+            let recorder = RunRecorder(store: history, goal: "synthetic", profile: Profile())
+            recorder.capture(Data([7,8,9]))
+            recorder.end("done","ok")
+            RunStore.flush()
+            guard let row = try await history.load().first else { throw Failure.protocolError }
+            let engine = try EmbeddedRun(task: task, run: run, goal: "journal", binding: "v1", seconds: 10,
+                                         journal: journal.prepare(task: task, run: run))
+            try engine.fact(["kind": "start"])
+            try files.moveItem(at: history.folder(row), to: history.root.appending(path: ".deleting-" + UUID().uuidString))
+            exit(73)
+        case "retire-journal":
+            guard try await history.load().isEmpty,
+                  try files.contentsOfDirectory(atPath: history.root.path).isEmpty else { throw Failure.protocolError }
+            _ = try journal.latest()
+            try files.moveItem(at: journal.root, to: root.appending(path: ".journal-deleting"))
+            exit(73)
+        case "verify-retired":
+            _ = try journal.prepare(task: task, run: run)
+            guard (try? journal.latest()) == nil,
+                  !files.fileExists(atPath: root.appending(path: ".journal-deleting").path),
+                  try await history.load().isEmpty else { throw Failure.protocolError }
+            _ = try store.latest()
         case "write-failure", "unconfirmed", "confirmed":
             let item = FlippedAXAttribute(process: target, attribute: .manualAccessibility, owner: lease.generation)
             let path = stage == "write-failure" ? root : intent
