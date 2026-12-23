@@ -26,7 +26,8 @@ final class ManualAccessibilityController: @unchecked Sendable {
     private static let messagingTimeout: Float = 0.25
 
     private let lock = NSLock()
-    private let saveQueue = DispatchQueue(label: "app.duplix.manual-ax-save")
+    private var pending: [FlippedAXAttribute] = []
+    private var storageAvailable = true
     private var ledger = ManualAccessibilityLedger()
     var stateFile: URL? = URL.applicationSupportDirectory.appending(path: "Duplix/ax-enablement.json")
 
@@ -38,12 +39,21 @@ final class ManualAccessibilityController: @unchecked Sendable {
         return current as? Bool
     }
 
-    private static func flipOn(_ axApp: AXUIElement, attribute: AXEnablementAttribute) -> ManualAXOutcome {
-        let wasOn = readBool(axApp, attribute: attribute) == true
-        if wasOn { return .alreadyOn }
-        let err = AXUIElementSetAttributeValue(axApp, attribute.rawValue as CFString, kCFBooleanTrue)
-        let isNowOn = readBool(axApp, attribute: attribute) == true
-        return ManualAccessibilityLedger.evaluateFlip(wasOn: false, setSucceeded: err == .success, isNowOn: isNowOn)
+    /// Hold the same lock from the preflight read through durable intent and read-back.
+    private func flipOn(_ app: AXUIElement, _ id: ProcessIdentity, attribute: AXEnablementAttribute) -> ManualAXOutcome {
+        guard let original = Self.readBool(app, attribute: attribute) else { return .failed }
+        if original { return .alreadyOn }
+        let item = FlippedAXAttribute(process: id, attribute: attribute)
+        guard storageAvailable, let file = stateFile, !pending.contains(item),
+              Self.persist(pending + [item], to: file) else { return .failed }
+        pending.append(item)
+        guard ProcessIdentity.of(id.pid) == id, Self.readBool(app, attribute: attribute) == false else {
+            pending.removeLast()
+            storageAvailable = Self.persist(pending, to: file)
+            return .failed
+        }
+        AXUIElementSetAttributeValue(app, attribute.rawValue as CFString, kCFBooleanTrue)
+        return Self.readBool(app, attribute: attribute) == true ? .flipped : .failed
     }
 
     /// Turns on web Accessibility for Chromium browsers / Electron apps if currently off.
@@ -74,73 +84,64 @@ final class ManualAccessibilityController: @unchecked Sendable {
         let axApp = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(axApp, Self.messagingTimeout)
 
-        // Primary: AXEnhancedUserInterface works on both Google Chrome and Electron webviews.
-        let enhancedOutcome = Self.flipOn(axApp, attribute: .enhancedUserInterface)
-        var manualOutcome: ManualAXOutcome? = nil
-        if isElectron && enhancedOutcome == .failed {
-            manualOutcome = Self.flipOn(axApp, attribute: .manualAccessibility)
-        }
-
         lock.lock()
-        var changed = false
-        if enhancedOutcome != .failed || manualOutcome == nil {
-            changed = ledger.record(id, attribute: .enhancedUserInterface, enhancedOutcome, now: now) || changed
+        defer { lock.unlock() }
+        guard ledger.due(id, now: now) else { return false }
+        let enhanced = flipOn(axApp, id, attribute: .enhancedUserInterface)
+        ledger.record(id, attribute: .enhancedUserInterface, enhanced, now: now)
+        if isElectron && enhanced == .failed {
+            let manual = flipOn(axApp, id, attribute: .manualAccessibility)
+            ledger.record(id, attribute: .manualAccessibility, manual, now: now)
+            return manual == .flipped
         }
-        if let manualOutcome {
-            changed = ledger.record(id, attribute: .manualAccessibility, manualOutcome, now: now) || changed
-        }
-        let flipped = ledger.flipped
-        let file = stateFile
-        lock.unlock()
-
-        if changed, let file {
-            saveQueue.async { Self.persist(flipped, to: file) }
-        }
-        return enhancedOutcome == .flipped || manualOutcome == .flipped
+        return enhanced == .flipped
     }
 
-    /// Restores every attribute Duplix flipped itself back to `false`.
     func restoreAll() {
         lock.lock()
-        let flipped = ledger.takeFlippedAndReset()
-        let file = stateFile
-        lock.unlock()
-
-        for item in flipped where ProcessIdentity.stillBound(item.process, current: ProcessIdentity.of(item.process.pid)) {
-            let axApp = AXUIElementCreateApplication(item.process.pid)
-            AXUIElementSetMessagingTimeout(axApp, Self.messagingTimeout)
-            AXUIElementSetAttributeValue(axApp, item.attribute.rawValue as CFString, kCFBooleanFalse)
-        }
-        if let file {
-            saveQueue.sync { Self.persist([], to: file) }
-        }
+        defer { lock.unlock() }
+        _ = ledger.takeFlippedAndReset()
+        restorePending()
     }
 
-    /// Cleans up processes left enabled if a previous run crashed or was killed.
     func restoreAfterCrash() {
         lock.lock()
-        let file = stateFile
-        lock.unlock()
-        guard let file, let data = try? Data(contentsOf: file) else { return }
-        for item in ManualAccessibilityLedger.decodeFlipped(data)
-            where ProcessIdentity.stillBound(item.process, current: ProcessIdentity.of(item.process.pid)) {
-            let axApp = AXUIElementCreateApplication(item.process.pid)
-            AXUIElementSetMessagingTimeout(axApp, Self.messagingTimeout)
-            AXUIElementSetAttributeValue(axApp, item.attribute.rawValue as CFString, kCFBooleanFalse)
-        }
-        try? FileManager.default.removeItem(at: file)
-    }
-
-    private static func persist(_ items: [FlippedAXAttribute], to file: URL) {
-        if items.isEmpty {
-            try? FileManager.default.removeItem(at: file)
+        defer { lock.unlock() }
+        guard let file = stateFile, FileManager.default.fileExists(atPath: file.path) else { return }
+        guard let data = try? Data(contentsOf: file),
+              let records = try? JSONDecoder().decode([FlippedAXAttribute].self, from: data) else {
+            storageAvailable = false
             return
         }
-        let dir = file.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        if let data = ManualAccessibilityLedger.encodeFlipped(items) {
-            try? data.write(to: file, options: .atomic)
+        pending = records
+        restorePending()
+    }
+
+    private func restorePending() {
+        guard storageAvailable, let file = stateFile, !pending.isEmpty else { return }
+        pending = pending.filter { item in
+            let pid = item.process.pid
+            guard let current = ProcessIdentity.of(pid) else { return kill(pid, 0) == 0 || errno != ESRCH }
+            guard current == item.process else { return false }
+            let app = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(app, Self.messagingTimeout)
+            guard let enabled = Self.readBool(app, attribute: item.attribute) else { return true }
+            if !enabled { return false }
+            AXUIElementSetAttributeValue(app, item.attribute.rawValue as CFString, kCFBooleanFalse)
+            return Self.readBool(app, attribute: item.attribute) != false
         }
+        storageAvailable = Self.persist(pending, to: file)
+    }
+
+    static func persist(_ items: [FlippedAXAttribute], to file: URL) -> Bool {
+        guard items.count <= ManualAccessibilityLedger.maxSavedRows,
+              let data = ManualAccessibilityLedger.encodeFlipped(items) else { return false }
+        do {
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+            try data.write(to: file, options: .atomic)
+            return true
+        } catch { return false }
     }
 }
 
@@ -853,6 +854,7 @@ enum FrontWindow {
 /// Shared `@MainActor` bridge between `Screen` (observation) and `Desktop` (element actions & hit-test).
 @MainActor final class AccessibilityContext {
     let enabler: ManualAccessibilityController
+    private(set) var observation: ContinuousClock.Instant?
     private(set) var latestSnapshot: PageSnapshot?
     private(set) var liveElements: [Int: LiveUIElement] = [:]
 
@@ -861,7 +863,7 @@ enum FrontWindow {
     }
 
     /// Captures a bounded AX snapshot for the active display off the main thread.
-    func refresh(displayFrame: CGRect, detailed: Bool = false, query: String? = nil) async -> PageSnapshot? {
+    func refresh(displayFrame: CGRect, capturedAt: ContinuousClock.Instant = .now, detailed: Bool = false, query: String? = nil) async -> PageSnapshot? {
         guard let app = NSWorkspace.shared.frontmostApplication else {
             latestSnapshot = nil
             liveElements.removeAll()
@@ -890,6 +892,7 @@ enum FrontWindow {
         }
         guard !Task.isCancelled else { return nil }
         let current = NSWorkspace.shared.frontmostApplication?.processIdentifier == pid ? result : nil
+        observation = capturedAt
         latestSnapshot = current?.snapshot
         liveElements = current?.liveElements ?? [:]
         return latestSnapshot
@@ -910,6 +913,7 @@ enum FrontWindow {
     }
 
     func cleanup() {
+        observation = nil
         latestSnapshot = nil
         liveElements.removeAll()
         enabler.restoreAll()

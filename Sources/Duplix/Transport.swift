@@ -8,6 +8,7 @@ enum Failure: Error {
     case stalled(String)
     case unsupportedVoice
     case server(ServiceIssue)
+    case retryable(Int)
 
     static func userMessage(_ error: Error) -> String {
         switch error {
@@ -18,6 +19,7 @@ enum Failure: Error {
         case Failure.timeout(let message): message
         case Failure.stalled(let message): message
         case Failure.unsupportedVoice: "当前模型暂不支持语音输入，请使用文字输入。"
+        case Failure.retryable(let status): ServiceIssue(code: nil, status: status).message
         case Failure.server(let issue): issue.message
         case let urlError as URLError:
             switch urlError.code {
@@ -72,7 +74,9 @@ enum ServiceIssue: Equatable {
 enum Vault {
     static func account(_ profile: Profile) throws -> String {
         guard let url = profile.endpoint else { throw Failure.key }
-        return url.absoluteString + "#" + profile.model
+        let destination = url.absoluteString + "#" + profile.model
+        guard let version = profile.credentialID else { return destination }
+        return "duplix-v1:" + version.uuidString + ":" + destination
     }
     static func query(_ account: String) -> Object {
         [kSecClass as String:kSecClassGenericPassword,
@@ -330,10 +334,11 @@ final class HTTPConversation: Conversation {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = payload
 
-        let (data, response) = try await fetchWithRetry(request)
+        let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw Failure.connection }
         let object = (try? JSONSerialization.jsonObject(with: data)) as? Object
 
+        if [429, 500, 502, 503, 504].contains(http.statusCode) { throw Failure.retryable(http.statusCode) }
         if !(200...299).contains(http.statusCode) {
             let code = (object?["error"] as? Object)?["code"] as? String
             throw Failure.server(ServiceIssue(code: code, status: http.statusCode))
@@ -350,20 +355,5 @@ final class HTTPConversation: Conversation {
             history.append(contentsOf: output)
         }
         return events
-    }
-
-    private func fetchWithRetry(_ request: URLRequest) async throws -> (Data, URLResponse) {
-        let retryable: Set<Int> = [429, 500, 502, 503, 504]
-        for attempt in 0..<2 {
-            try Task.checkCancellation()
-            guard !closed else { throw Failure.interrupted }
-            let result = try await session.data(for: request)
-            if let http = result.1 as? HTTPURLResponse, retryable.contains(http.statusCode), attempt == 0 {
-                try await Task.sleep(for: .seconds(1))
-                continue
-            }
-            return result
-        }
-        throw Failure.connection
     }
 }

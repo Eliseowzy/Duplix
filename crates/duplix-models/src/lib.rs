@@ -1,6 +1,6 @@
 //! Provider protocols. Neither API keys nor network handles cross this boundary.
-use crate::action::prefix;
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
+use duplix_types::prefix;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as V, json};
 use std::collections::HashSet;

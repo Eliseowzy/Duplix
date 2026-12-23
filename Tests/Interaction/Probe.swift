@@ -90,6 +90,8 @@ import DuplixCore
         func model(_ p: CGPoint) -> (Int, Int) {
             (Int((p.x - display.minX) / display.width * 1000), Int((p.y - display.minY) / display.height * 1000))
         }
+        guard let lease = try? DesktopLease() else { exit(2) }
+        defer { withExtendedLifetime(lease) {} }
         let hands = Desktop()
         defer {
             hands.releaseAll()

@@ -1,8 +1,6 @@
-//! Platform-independent Duplix engine. Native hosts own permissions and desktop I/O.
-pub mod accessibility;
+#![forbid(unsafe_code)]
 pub mod action;
 pub mod agent;
-mod ffi;
-pub mod input;
+mod decision;
 pub mod review;
-pub mod wire;
+pub use decision::*;

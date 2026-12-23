@@ -4,6 +4,7 @@ import DuplixCore
 struct SettingsView: View {
     @ObservedObject var model: Assistant
     @State private var showingModels = false
+    @State private var confirmErase = false
 
     private func settingRow(_ label: String, @ViewBuilder content: () -> some View) -> some View {
         HStack(spacing: 10) {
@@ -127,6 +128,25 @@ struct SettingsView: View {
                                         text: $model.secret)
                         }
                     }.clipShape(RoundedRectangle(cornerRadius: 10))
+                    Button("回退到上一版已核验配置") { model.rollback() }
+                    Text("保存时核对模型和凭据，新配置只用于后续任务。旧版密钥留在钥匙串，供回退使用。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Toggle("为后续任务保存本机动作日志", isOn: $model.journalEnabled)
+                    Text("记录任务编号、派发与回执状态，保留至手动删除。日志不含截图、语音和输入内容，仅供核实，不能续跑。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    HStack {
+                        Button("核对最近任务") {
+                            do { model.status = try ActionLogs.local.latest() }
+                            catch { model.status = "没有可核实的动作日志" }
+                        }
+                        Button("删除动作日志", role: .destructive) { confirmErase = true }
+                    }
+                    .confirmationDialog("删除全部动作日志？删除后不能再用日志核实之前的派发。", isPresented: $confirmErase) {
+                        Button("删除", role: .destructive) {
+                            do { try ActionLogs.local.erase(); model.status = "动作日志已删除" }
+                            catch { model.status = "无法删除动作日志" }
+                        }
+                    }
                     if let issue = model.configurationIssue {
                         Label(issue, systemImage: "exclamationmark.circle").foregroundStyle(.orange)
                     } else if let endpoint = model.profile.endpoint, let host = endpoint.host {

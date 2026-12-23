@@ -1,0 +1,15 @@
+[package]
+name = "duplix-ffi"
+version = "0.4.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+duplix-runtime = { path = "../duplix-runtime" }
+duplix-protocol = { path = "../duplix-protocol" }
+base64 = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }

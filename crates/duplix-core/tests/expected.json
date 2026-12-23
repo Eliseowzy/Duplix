@@ -1,0 +1,17 @@
+{
+ "state":{"revision":0,"phase":"ready","turn":0,"retried":false,"budget":{"steps":0,"defers":0},"remaining_ms":1000,"reserved":0,
+ "narration":{"last":"","count":0,"empty":0},"stall":{"streak":0,"history":[]},
+ "serial":{"calls":[],"index":0,"policy":{"skip":null,"deferred":false,"settle":false,"inspectionOnly":false,"performed":false},"active":null,"reviewed":false,"performed":[]},
+ "pending":[],"results":{},"constraints":{},"judgments":{},"outcome":null,"unresolved":null,"verification":[]},
+ "changes":[
+ [{"revision":1,"phase":"model","turn":1,"remaining_ms":999},[{"kind":"model","turn":1,"retry":false}]],
+ [{"revision":2,"phase":"reading","reserved":3,"pending":[0,1,2],"remaining_ms":997},[{"kind":"read","id":0,"query":"a"},{"kind":"read","id":1,"query":"b"},{"kind":"read","id":2,"query":"c"}]],
+ [{"revision":3,"reserved":2,"pending":[0,2],"results":{"1":"B"},"budget":{"steps":1,"defers":0},"remaining_ms":994},[]],
+ [{"revision":4,"reserved":1,"pending":[0],"results":{"1":"B","2":"C"},"budget":{"steps":2,"defers":0},"remaining_ms":990},[]],
+ [{"revision":5,"phase":"model","turn":2,"reserved":0,"pending":[],"results":{"0":"A","1":"B","2":"C"},"budget":{"steps":3,"defers":0},"remaining_ms":985},[{"kind":"joined","results":["A","B","C"]},{"kind":"model","turn":2,"retry":false}]],
+ [{"revision":6,"turn":3,"remaining_ms":979,"narration":{"last":"","count":0,"empty":1}},[{"kind":"refresh","nudge":true},{"kind":"model","turn":3,"retry":false}]],
+ [{"revision":7,"turn":4,"narration":{"last":"ok","count":1,"empty":0}},[{"kind":"refresh","nudge":false},{"kind":"model","turn":4,"retry":false}]],
+ [{"revision":8,"phase":"cleaning","outcome":{"kind":"answer","text":"ok"}},[{"kind":"cleanup"}]],
+ [{"revision":9,"phase":"terminal"},[{"kind":"complete","outcome":{"kind":"answer","text":"ok"}}]]
+ ]
+}

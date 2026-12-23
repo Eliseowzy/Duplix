@@ -101,7 +101,7 @@ extension Eyes {
             let cg = try await image(filter, width: width, height: height)
             guard let encoded = try await Self.encode(cg, maxBytes: maxBytes) else { continue }
             try Task.checkCancellation()
-            let snapshot = includeAccessibility ? await accessibility.refresh(displayFrame: displayFrame) : nil
+            let snapshot = includeAccessibility ? await accessibility.refresh(displayFrame: displayFrame, capturedAt: capturedAt) : nil
             try Task.checkCancellation()
             return Shot(jpeg: encoded.jpeg, frame: displayFrame, displayID: display.displayID,
                         capturedAt: capturedAt, fingerprint: encoded.fingerprint, uiState: snapshot?.stateSignature)
@@ -147,7 +147,7 @@ extension Eyes {
     }
 
     func inspect(query: String?, on shot: Shot) async -> String {
-        if let snapshot = await accessibility.refresh(displayFrame: shot.frame, detailed: true, query: query) {
+        if let snapshot = await accessibility.refresh(displayFrame: shot.frame, capturedAt: shot.capturedAt, detailed: true, query: query) {
             return snapshot.detailedInspection(query: query)
         }
         return "UI inspection unavailable for the current application.\n" + context()

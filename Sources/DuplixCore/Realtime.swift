@@ -49,6 +49,8 @@ public enum CompatibleAPI: String, Codable, CaseIterable, Sendable {
 public struct Profile: Codable, Equatable, Sendable {
     public static let effortLevels = ["low", "high", "max"]
 
+    /// A reference only. Legacy profiles have no version suffix.
+    public var credentialID: UUID?
     public var service: Service = .gemini {
         didSet { if service != oldValue { resetCompatibleModel() } }
     }
@@ -59,13 +61,14 @@ public struct Profile: Codable, Equatable, Sendable {
         didSet { if baseURL != oldValue { resetCompatibleModel() } }
     }
     public var compatibleAPI: CompatibleAPI {
-        didSet { if compatibleAPI != oldValue { compatibleEffort = "" } }
+        didSet { if compatibleAPI != oldValue { compatibleEffort = ""; credentialID = nil } }
     }
     /// An empty effort leaves the decision to the server. An empty list means no reasoning.
     public var compatibleEffort = ""
     public private(set) var compatibleLevels: [String]?
 
     private mutating func resetCompatibleModel() {
+        credentialID = nil
         compatibleEffort = ""
         compatibleLevels = nil
     }
@@ -81,8 +84,8 @@ public struct Profile: Codable, Equatable, Sendable {
         compatibleLevels ?? ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
     }
     /// Optional for Qwen: empty uses the region's shared endpoint.
-    public var workspace = ""
-    public var region = "cn-beijing"
+    public var workspace = "" { didSet { if workspace != oldValue { credentialID = nil } } }
+    public var region = "cn-beijing" { didSet { if region != oldValue { credentialID = nil } } }
     /// Reasoning effort for DeepSeek Responses API ("low", "high", "max").
     public var effort = "low"
 
@@ -100,6 +103,7 @@ public struct Profile: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        credentialID = try c.decodeIfPresent(UUID.self, forKey: .credentialID)
         service = try c.decodeIfPresent(Service.self, forKey: .service) ?? .gemini
         model = try c.decodeIfPresent(String.self, forKey: .model) ?? service.model
         baseURL = try c.decodeIfPresent(String.self, forKey: .baseURL) ?? ""

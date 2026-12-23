@@ -16,8 +16,7 @@ enum Input {
     case audio(Data)
 }
 
-/// Runs one conversation and owns observation cleanup. A question or deferred
-/// action ends the batch so the model sees fresh context before continuing.
+/// Native work adapter. All decisions and ordered work originate in the embedded runtime.
 @MainActor final class Operator {
     static let maxSteps = TaskBudget.maxSteps
     static let maxConsecutiveDefers = TaskBudget.maxDefers
@@ -56,7 +55,13 @@ enum Input {
     }
 
     /// Speech from the user while the task runs. It joins the next turn so no response is cut off.
-    func say(_ audio: Data) { history?.add("补充语音"); speech = (speech ?? Data()) + audio }
+    func say(_ audio: Data) {
+        history?.add("补充语音")
+        speech = (speech ?? Data()) + audio
+        if let id = recordingID {
+            do { try runtime?.release(id); recordingID = nil } catch { inputFailed = true }
+        }
+    }
 
     private func takeSpeech() -> Data? {
         defer { speech = nil }
@@ -90,60 +95,6 @@ enum Input {
         watcher = nil
     }
 
-    private var deadline = ContinuousClock.now
-    private var budget = TaskBudget()
-    private var steps: Int { budget.steps }
-    private var stallGuard = StallGuard()
-
-    private func remaining() throws -> Duration {
-        try Task.checkCancellation()
-        let left = ContinuousClock.now.duration(to: deadline)
-        guard left > .zero else { throw Failure.limit }
-        return left
-    }
-
-    private func check() throws { _ = try remaining() }
-
-    private func countStep(invalid: Bool = false) throws {
-        guard budget.charge(invalid: invalid) else { throw Failure.limit }
-    }
-
-    func run(_ input: Input) async throws -> Outcome {
-        defer {
-            pause()
-            eyes.cleanup()
-        }
-        deadline = .now + .seconds(seconds)
-        budget = TaskBudget()
-        stallGuard.reset()
-        var shot = try await begin(input)
-        var narration = Narration()
-        while true {
-            let left = try remaining()
-            let error: Failure = left < turnTimeout ? .limit : .timeout("模型响应超时，已停止。")
-            let events = try await conversation.awaiting(min(left, turnTimeout), onTimeout: error) {
-                try await conversation.next()
-            }
-            try check()
-            for event in events {
-                switch event {
-                case .text(let part), .transcript(let part):
-                    narration.output += part
-                case .tools(let calls):
-                    pause()
-                    if !narration.output.isEmpty { history?.add("模型回复", narration.output) }
-                    narration = Narration()
-                    if let outcome = try await executeBatch(calls, shot: &shot) { return outcome }
-                case .end:
-                    pause()
-                    if let outcome = try await endTurn(&narration, shot: &shot) { return outcome }
-                default:
-                    break
-                }
-            }
-        }
-    }
-
     private func capture() async throws -> Shot {
         try check()
         let shot = try await eyes.capture()
@@ -175,170 +126,272 @@ enum Input {
         return shot
     }
 
-    private func endTurn(_ state: inout Narration, shot: inout Shot) async throws -> Outcome? {
-        let audio = takeSpeech()
-        let needsNudge: Bool
-        switch state.end(speech: audio != nil, steps: steps) {
-        case .answer(let answer): return .answer(answer)
-        case .stop: throw Failure.stalled("模型未返回后续操作，已停止。")
-        case .nudge: needsNudge = true
-        case .resume:
-            needsNudge = false
-            if !state.output.isEmpty {
-                history?.add("模型回复", state.output)
-                progress(steps, state.output)
-            }
-            state.output = ""
+    private var runtime: EmbeddedRun?
+    private var calls = [Call]()
+    private var results = [(Call, String)]()
+    private var output = ""
+    private var buffered = [Event]()
+    private var approval: ActionReview?
+    private var recordingID: UUID?
+    private var inputFailed = false
+    private var activeScope = false
+    private var cleaned = false
+    var taskID = UUID()
+    var journal: URL?
+    let runID = UUID()
+    var unsafeToRepeat: Bool { runtime?.unsafeToRepeat ?? false }
+
+    func beginSupplement() {
+        guard recordingID == nil else { return }
+        let id = UUID()
+        recordingID = id
+        do { try runtime?.block(id) } catch { inputFailed = true }
+    }
+
+    private func remaining() throws -> Duration {
+        try Task.checkCancellation()
+        guard let runtime, runtime.remaining > .zero else { throw Failure.limit }
+        return runtime.remaining
+    }
+
+    private func check() throws { _ = try remaining() }
+
+    private func endScope() {
+        if activeScope { interruption.endAction(); activeScope = false }
+    }
+
+    private func cleanup() {
+        guard !cleaned else { return }
+        cleaned = true
+        pause()
+        endScope()
+        eyes.cleanup()
+        if let runtime, runtime.phase != "terminal", runtime.phase != "cleaning" {
+            _ = try? runtime.fact(["kind": "cancel"])
         }
-        shot = try await capture()
-        let text = needsNudge ? "Continue the task based on the current screen, or call finish_task when done.\n" + eyes.context() : nil
-        try await conversation.send(conversation.wire.turn(text: text, audio: audio, frame: shot.jpeg))
-        history?.capture(shot.jpeg)
-        watch()
-        return nil
     }
 
-    private struct Batch {
-        var policy = BatchPolicy()
-        var results = [(Call, String)]()
-        var actions = [ComputerAction]()
+    func run(_ input: Input) async throws -> Outcome {
+        guard runtime == nil, seconds > 0 else { throw Failure.limit }
+        let lease = hands is Desktop ? try DesktopLease() : nil
+        defer { withExtendedLifetime(lease) {} }
+        let goal: String
+        switch input {
+        case .text(let text): goal = text
+        case .audio: goal = "voice-" + runID.uuidString
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let binding = try encoder.encode(conversation.wire.profile).base64EncodedString()
+        let run = try EmbeddedRun(task: taskID, run: runID, goal: goal, binding: binding, seconds: seconds, journal: journal)
+        runtime = run
+        defer {
+            cleanup()
+            if run.phase == "cleaning" { _ = try? run.fact(["kind": "cleaned"]) }
+        }
+        var work = try run.fact(["kind": "start"])
+        var shot = try await begin(input)
+        while !work.isEmpty {
+            let item = work.removeFirst()
+            switch item.kind {
+            case "model":
+                if item.retry == true {
+                    guard try remaining() > .seconds(1) else { throw Failure.limit }
+                    try await Task.sleep(for: .seconds(1))
+                }
+                work += try await receive(run)
+            case "refresh":
+                if !output.isEmpty {
+                    history?.add("模型回复", output)
+                    progress(run.steps, output)
+                }
+                output = ""
+                shot = try await capture()
+                let text = item.nudge == true ? "Continue the task based on the current screen, or call finish_task when done.\n" + eyes.context() : nil
+                try await conversation.send(conversation.wire.turn(text: text, audio: takeSpeech(), frame: shot.jpeg))
+                history?.capture(shot.jpeg)
+                watch()
+            case "ask", "prepare", "confirm", "execute":
+                work += try await handle(item, on: shot, run: run)
+            case "record":
+                guard let i = item.index, calls.indices.contains(i), let message = item.message else { throw Failure.protocolError }
+                if item.skipped == true {
+                    let title = (try? ComputerAction(calls[i])).map(Self.describe) ?? calls[i].name
+                    history?.add(title + "（已跳过）", message, call: calls[i])
+                } else if message.hasPrefix("Not executed: ") {
+                    history?.add("无效动作", String(message.dropFirst(14)), call: calls[i])
+                }
+                results.append((calls[i], message))
+            case "observe":
+                let previous = shot
+                if item.deferred == true {
+                    let resume = interruption.resumeDeadline(for: .mouseButton, capturedAt: shot.capturedAt)
+                    let delay = max(deferWait, resume.map { ContinuousClock.now.duration(to: $0) } ?? .zero)
+                    if delay > .zero { try await Task.sleep(for: delay) }
+                } else if item.settle == true { try await eyes.settle() }
+                if item.inspection != true { shot = try await capture() }
+                work += try run.fact(["kind": "observed", "before": observation(previous), "after": observation(shot)])
+            case "reply":
+                try check()
+                guard let last = results.indices.last else { throw Failure.protocolError }
+                if let note = item.note, !note.isEmpty {
+                    results[last].1 += " (" + note + ")"
+                    history?.result(results[last].1)
+                }
+                if item.inspection != true { results[last].1 += "\n" + eyes.context() }
+                try await conversation.send(conversation.wire.results(results, frame: shot.jpeg, audio: takeSpeech()))
+                if item.inspection != true { history?.capture(shot.jpeg) }
+                watch()
+                progress(run.steps, "思考中…")
+            case "verify":
+                guard let turns = item.turns, !turns.isEmpty else { throw Failure.protocolError }
+                let verified = await confirm("请在目标应用核实之前的 \(turns.count) 次敏感操作已达到预期结果。确认后仅结束任务，不会再次执行。")
+                try Task.checkCancellation()
+                work += try run.fact(["kind": "verified", "confirmed": verified])
+            case "cleanup":
+                cleanup()
+                work += try run.fact(["kind": "cleaned"])
+            case "complete":
+                try Task.checkCancellation()
+                guard let outcome = item.outcome else { throw Failure.protocolError }
+                switch outcome.kind {
+                case "answer": return .answer(outcome.text ?? "")
+                case "finished":
+                    guard let i = outcome.index, calls.indices.contains(i), let message = outcome.message else { throw Failure.protocolError }
+                    history?.add("完成", call: calls[i])
+                    let items = outcome.items ?? []
+                    return .finished(message: message, card: items.isEmpty ? nil : ResultCard(title: outcome.title, items: items))
+                case "limit": throw Failure.limit
+                case "failed": throw Failure.stalled(outcome.reason ?? "任务中止")
+                default: throw Failure.interrupted
+                }
+            default: throw Failure.protocolError
+            }
+        }
+        throw Failure.protocolError
     }
 
-    private func executeBatch(_ calls: [Call], shot: inout Shot) async throws -> Outcome? {
-        var batch = Batch()
-        for call in calls {
+    private func observation(_ shot: Shot) -> Object {
+        var value: Object = ["fingerprint": Data(shot.fingerprint).base64EncodedString()]
+        if let ui = shot.uiState { value["ui"] = ui }
+        return value
+    }
+
+    private func receive(_ run: EmbeddedRun) async throws -> [EmbeddedRun.Work] {
+        while true {
+            let left = try remaining()
+            let error: Failure = left < turnTimeout ? .limit : .timeout("模型响应超时，已停止。")
+            if buffered.isEmpty {
+                do {
+                    buffered = try await conversation.awaiting(min(left, turnTimeout), onTimeout: error) {
+                        try await conversation.next()
+                    }
+                } catch Failure.retryable(let status) {
+                    do { return try run.fact(["kind": "retry_model", "status": status]) }
+                    catch { throw Failure.server(ServiceIssue(code: nil, status: status)) }
+                }
+            }
             try check()
-            if let reason = batch.policy.skip {
-                let title = (try? ComputerAction(call)).map(Self.describe) ?? call.name
-                history?.add(title + "（已跳过）", reason, call: call)
-                batch.results.append((call, reason))
-                continue
-            }
-            let action: ComputerAction
-            do {
-                action = try ComputerAction(call)
-            } catch let invalid as ComputerAction.Invalid {
-                try countStep(invalid: true)
-                history?.add("无效动作", invalid.reason, call: call)
-                batch.results.append((call, "Not executed: " + invalid.reason))
-                try batch.policy.record(nil, call.name == "ask_user" ? .invalidQuestion : .invalid)
-                continue
-            }
-            history?.add(Self.describe(action), call: call)
-            if let outcome = try await executeAction(action, call: call, shot: shot, batch: &batch) {
-                return outcome
+            guard !buffered.isEmpty else { continue }
+            switch buffered.removeFirst() {
+            case .failed(let code, _): throw Failure.server(ServiceIssue(code: code))
+            case .interrupted: throw Failure.interrupted
+            case .text(let part), .transcript(let part): output += part
+            case .tools(let batch):
+                pause()
+                if !output.isEmpty { history?.add("模型回复", output) }
+                output = ""
+                if inputFailed { throw Failure.interrupted }
+                while recordingID != nil {
+                    try check()
+                    try await Task.sleep(for: .milliseconds(25))
+                }
+                calls = batch
+                results = []
+                let proposals: [Object] = batch.map { ["id": $0.id, "name": $0.name, "arguments": $0.arguments] }
+                return try run.fact(["kind": "tools", "calls": proposals, "superseded": speech != nil])
+            case .end:
+                pause()
+                while recordingID != nil {
+                    try check()
+                    try await Task.sleep(for: .milliseconds(25))
+                }
+                return try run.fact(["kind": "end", "output": output, "speech": speech != nil])
+            default: break
             }
         }
-        let previous = shot
-        if !batch.policy.inspectionOnly { shot = try await refreshObservation(batch, after: previous) }
-        try evaluateProgress(&batch, before: previous, after: shot)
-        if !batch.policy.inspectionOnly, let last = batch.results.indices.last {
-            batch.results[last].1 += "\n" + eyes.context()
-        }
-        try check()
-        try await conversation.send(conversation.wire.results(batch.results, frame: shot.jpeg, audio: takeSpeech()))
-        if !batch.policy.inspectionOnly { history?.capture(shot.jpeg) }
-        watch()
-        progress(steps, "思考中…")
-        return nil
     }
 
-    private func executeAction(_ action: ComputerAction, call: Call, shot: Shot, batch: inout Batch) async throws -> Outcome? {
-        let receipt: ActionReceipt
-        var status = BatchPolicy.Receipt.performed
+    private func handle(_ item: EmbeddedRun.Work, on shot: Shot, run: EmbeddedRun) async throws -> [EmbeddedRun.Work] {
+        guard let index = item.index, calls.indices.contains(index) else { throw Failure.protocolError }
+        let call = calls[index]
+        let action = try ComputerAction(call)
+        var status = "performed"
+        var receipt: ActionReceipt
+        var attempt: Int?
         do {
-            switch interruption.beginAction(action.scope, capturedAt: shot.capturedAt) {
-            case .interrupted:
-                hands.releaseAll()
-                throw Failure.interrupted
-            case .deferFreshFrame(let reason):
-                throw DeferredAction(reason: reason)
-            case .allow:
-                break
-            }
-            defer { interruption.endAction() }
-            guard steps < Self.maxSteps else { throw Failure.limit }
-            switch action {
-            case .finish(let message, let title, let items):
-                try countStep()
-                return .finished(message: message, card: items.isEmpty ? nil : ResultCard(title: title, items: items))
-            case .ask(let question):
-                progress(steps + 1, question)
-                let start = ContinuousClock.now
-                guard let answer = await ask(question) else { throw Failure.interrupted }
-                deadline += start.duration(to: .now)
-                receipt = ActionReceipt("User replied: " + answer)
-            case .inspectUI(let query):
-                progress(steps + 1, Self.describe(action))
-                receipt = ActionReceipt(await eyes.inspect(query: query, on: shot))
-            default:
-                let approval = try await hands.review(action, on: shot)
-                if let review = approval {
+            if item.kind == "prepare" || item.kind == "ask" {
+                try check()
+                history?.add(Self.describe(action), call: call)
+                switch interruption.beginAction(action.scope, capturedAt: shot.capturedAt) {
+                case .interrupted: hands.releaseAll(); throw Failure.interrupted
+                case .deferFreshFrame(let reason): throw DeferredAction(reason: reason)
+                case .allow: activeScope = true
+                }
+                if let question = item.question {
+                    progress(run.steps + 1, question)
+                    guard let answer = await ask(question) else { throw Failure.interrupted }
+                    receipt = ActionReceipt("User replied: " + answer)
+                } else {
+                    guard item.action == action else { throw Failure.protocolError }
+                    approval = nil
+                    if case .inspectUI = action {} else { approval = try await hands.review(action, on: shot) }
                     try check()
-                    let start = ContinuousClock.now
-                    guard await confirm(review.message) else { throw Failure.interrupted }
-                    deadline += start.duration(to: .now)
-                    try check()
-                    guard try await hands.review(action, on: shot) == review else {
+                    if inputFailed || recordingID != nil || speech != nil {
+                        throw DeferredAction(reason: "User input pending. Reconsider the batch.")
+                    }
+                    return try run.fact(["kind": "reviewed", "required": approval != nil])
+                }
+            } else if item.kind == "confirm" {
+                guard let approval else { throw Failure.protocolError }
+                let accepted = await confirm(approval.message)
+                try Task.checkCancellation()
+                if accepted {
+                    guard try await hands.review(action, on: shot) == approval else {
                         throw DeferredAction(reason: "The target changed during confirmation. Check the new screen.")
                     }
-                    status = .reviewed
+                    if inputFailed || recordingID != nil || speech != nil { throw DeferredAction(reason: "User input pending.") }
                 }
+                return try run.fact(["kind": "decision", "approved": accepted])
+            } else {
+                guard item.action == action, item.reviewed == (approval != nil) else { throw Failure.protocolError }
                 try check()
-                progress(steps + 1, Self.describe(action))
-                receipt = try await hands.perform(action, on: shot, approval: approval)
+                guard !inputFailed, recordingID == nil, speech == nil else { throw Failure.interrupted }
+                if hands is Desktop { try DesktopLease.checkPeers() }
+                attempt = try run.startAttempt()
+                progress(run.steps + 1, Self.describe(action))
+                if approval != nil { status = "reviewed" }
+                if case .inspectUI(let query) = action {
+                    receipt = ActionReceipt(await eyes.inspect(query: query, on: shot))
+                } else {
+                    receipt = try await hands.perform(action, on: shot, approval: approval)
+                }
             }
-            batch.actions.append(action)
+        } catch let failure where attempt != nil && (hands as? Desktop)?.postedInput == true {
+            // A refusal or takeover after posting input cannot prove non-execution.
+            _ = try? run.fact(["kind": "result", "status": status, "message": "partial input",
+                               "impact": ["known": 0, "uncertain": 1, "remaining": 0]], attempt: attempt)
+            throw failure
         } catch let deferred as DeferredAction {
-            try check()
-            guard budget.charge(deferred: true) else { throw Failure.limit }
-            status = .deferred
+            status = "deferred"
             receipt = ActionReceipt("Skipped: " + deferred.reason)
-            progress(steps, "画面已变化，重新确认…")
+            progress(run.steps, "画面已变化，重新确认…")
         } catch let refusal as Refusal {
-            status = status == .reviewed ? .reviewedRefusal : .refused
+            status = status == "reviewed" ? "reviewedRefusal" : "refused"
             receipt = ActionReceipt("Refused: " + refusal.reason)
         }
-        try batch.policy.record(action, status)
-        if !batch.policy.deferred {
-            try countStep()
-        }
-        batch.results.append((call, receipt.message))
+        endScope()
         history?.result(receipt.message, point: receipt.point)
-        return nil
-    }
-
-    private func refreshObservation(_ batch: Batch, after shot: Shot) async throws -> Shot {
-        try check()
-        if batch.policy.deferred {
-            let resume = interruption.resumeDeadline(for: .mouseButton, capturedAt: shot.capturedAt)
-            let delay = max(deferWait, resume.map { ContinuousClock.now.duration(to: $0) } ?? .zero)
-            if delay > .zero { try await Task.sleep(for: delay) }
-        } else if batch.policy.settle {
-            try await eyes.settle()
-        }
-        return try await capture()
-    }
-
-    private func evaluateProgress(_ batch: inout Batch, before: Shot, after: Shot) throws {
-        guard !batch.policy.deferred, !batch.actions.isEmpty, let last = batch.results.indices.last else { return }
-        let assessment = stallGuard.record(actions: batch.actions, before: before, after: after)
-        var notes = [String]()
-        if after.visuallyUnchanged(from: before), batch.actions.contains(where: \.changesScreen) {
-            if case .scroll = batch.actions.last {
-                notes.append("No visible change on screen; the target may not be scrollable or reached the boundary.")
-            } else {
-                notes.append("No visible change on screen.")
-            }
-        }
-        if case .warn(let warning) = assessment { notes.append(warning) }
-        if !notes.isEmpty {
-            batch.results[last].1 += " (" + notes.joined(separator: " ") + ")"
-            history?.result(batch.results[last].1)
-        }
-        if case .stop(let reason) = assessment {
-            history?.capture(after.jpeg)
-            throw Failure.stalled(reason)
-        }
+        return try run.fact(["kind": "result", "status": status, "message": receipt.message], attempt: attempt)
     }
 }

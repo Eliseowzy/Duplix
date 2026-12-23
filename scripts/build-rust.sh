@@ -11,8 +11,8 @@ esac
 libs=()
 for cpu in "${targets[@]}"; do
   target="$cpu-apple-darwin"
-  MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --locked --target-dir target --target "$target" --release
-  libs+=("target/$target/release/libduplix_core.a")
+  MACOSX_DEPLOYMENT_TARGET=14.0 cargo build -p duplix-ffi --locked --target-dir target --target "$target" --release
+  libs+=("target/$target/release/libduplix_ffi.a")
 done
 out=".build/rust"
 mkdir -p "$out"

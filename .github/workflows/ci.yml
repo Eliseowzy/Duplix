@@ -21,6 +21,10 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
+      - name: 隔离离线重放
+        run: |
+          cargo fetch --locked
+          python scripts/replay.py
       - name: Rust 核心测试
         run: cargo test --locked
 
@@ -38,6 +42,9 @@ jobs:
           swift --version
           rustc --version
           cargo --version
+      - name: 安装 G2 锁定依赖
+        working-directory: prototypes/even-g2
+        run: npm ci --ignore-scripts
       - name: 静态检查、单元测试与探针编译
         run: ./scripts/lint.sh
       - name: 构建应用并核对许可证

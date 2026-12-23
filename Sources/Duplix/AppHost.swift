@@ -203,7 +203,9 @@ import DuplixCore
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let isPanelTest = CommandLine.arguments.contains("--panel-test")
-        if !isPanelTest { ManualAccessibilityController.shared.restoreAfterCrash() }
+        if !isPanelTest, let lease = try? DesktopLease() {
+            withExtendedLifetime(lease) { ManualAccessibilityController.shared.restoreAfterCrash() }
+        }
         if isPanelTest {
             model.historyStore = RunStore(root: FileManager.default.temporaryDirectory.appending(path: UUID().uuidString))
         }

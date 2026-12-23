@@ -1,14 +1,19 @@
 //! Only this module handles foreign pointers. No borrowed input survives a call.
+mod handles;
 use crate::action::{Action, Combo};
 use crate::wire::{Profile, Reply, Service};
-use crate::{agent, input::Voice};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use duplix_runtime::{accessibility, action, agent, input, review, wire};
+use input::Voice;
 use serde::Deserialize;
 use serde_json::{Value, json, to_vec};
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Request {
+    Runtime {
+        request: duplix_protocol::Request,
+    },
     Tools,
     Batch {
         batch: agent::Batch,
@@ -91,6 +96,7 @@ fn transition(
 fn execute(bytes: &[u8]) -> Option<Vec<u8>> {
     let request = serde_json::from_slice::<Request>(bytes).ok()?;
     match request {
+        Request::Runtime { request } => return handles::request(request),
         Request::Tools => to_vec(&crate::action::tools().ok()?),
         Request::Batch {
             mut batch,
@@ -172,6 +178,8 @@ pub struct Buffer {
     len: usize,
 }
 
+/// # Safety
+/// The input must remain readable for len bytes until this call returns.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn duplix_request(bytes: *const u8, len: usize) -> Buffer {
     let empty = Buffer {
@@ -193,6 +201,8 @@ pub unsafe extern "C" fn duplix_request(bytes: *const u8, len: usize) -> Buffer 
     }
 }
 
+/// # Safety
+/// Pass an unmodified, live reply exactly once. A null reply is a no-op.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn duplix_free(reply: Buffer) {
     if !reply.data.is_null() {
@@ -216,6 +226,8 @@ pub extern "C" fn duplix_conflict(activity: u8, scope: u8) -> u8 {
     crate::input::conflict(activity, scope) as u8
 }
 
+/// # Safety
+/// Both arrays must remain readable for len bytes for this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn duplix_matches(
     lhs: *const u8,
@@ -238,9 +250,22 @@ pub unsafe extern "C" fn duplix_matches(
     }
 }
 
+#[repr(C)]
+pub struct Budget {
+    steps: u32,
+    defers: u32,
+}
+
 #[unsafe(no_mangle)]
-pub extern "C" fn duplix_charge(budget: &mut agent::Budget, deferred: bool, invalid: bool) -> bool {
-    budget.charge(deferred, invalid)
+pub extern "C" fn duplix_charge(budget: &mut Budget, deferred: bool, invalid: bool) -> bool {
+    let mut value = agent::Budget {
+        steps: budget.steps,
+        defers: budget.defers,
+    };
+    let accepted = value.charge(deferred, invalid);
+    budget.steps = value.steps;
+    budget.defers = value.defers;
+    accepted
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn duplix_max_steps() -> u32 {

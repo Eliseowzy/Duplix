@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/duplix-core"]
+members = ["crates/duplix-*"]
 resolver = "3"
 
 [profile.release]

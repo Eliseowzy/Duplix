@@ -1219,3 +1219,130 @@ private final class RejectedRequestProtocol: URLProtocol, @unchecked Sendable {
     try await waitFor { !assistant.busy }
     #expect(hands.actions == expected)
 }
+
+@Test @MainActor func supplementInvalidatesUnstartedBatchAndFinish() async throws {
+    let live = Live()
+    live.queue = [tools(("click", ["coordinate": [50, 50]]), ("finish_task", ["message": "stale"])),
+                  tools(("finish_task", ["message": "replanned"]))]
+    let hands = FakeHands()
+    let op = Operator(conversation: live, hands: hands, eyes: FakeEyes(), seconds: 30, deferWait: .zero)
+    op.say(Data(repeating: 7, count: 3200))
+    let outcome = try await op.run(.text("query"))
+    #expect(hands.actions.isEmpty)
+    #expect(outcome == .finished(message: "replanned", card: nil))
+    #expect(live.outputs.count == 2)
+}
+
+@Test @MainActor func completedWriteDisablesBlindRetryOnDisconnect() async throws {
+    let live = Live()
+    live.queue = [tools(("type", ["text": "draft"])), [.failed(code: nil)]]
+    let assistant = make(live)
+    assistant.start(.text("write"))
+    try await waitFor { !assistant.busy }
+    #expect(!assistant.canRetry)
+}
+
+@Test @MainActor func restorationIntentRejectsOverflowOrUnwritableLocation() throws {
+    let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let file = folder.appending(path: "record")
+    let item = FlippedAXAttribute(process: ProcessIdentity(pid: 0, startSec: 1, startUsec: 0),
+                                  attribute: .enhancedUserInterface)
+    #expect(ManualAccessibilityController.persist([item], to: file))
+    #expect(!ManualAccessibilityController.persist([item], to: file.appending(path: "child")))
+    #expect(!ManualAccessibilityController.persist(Array(repeating: item, count: 65), to: file))
+    #expect(ManualAccessibilityLedger.decodeFlipped(try Data(contentsOf: file)) == [item])
+}
+
+@Test @MainActor func journalBoundToTaskOmitsGoalAndArguments() async throws {
+    let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let logs = ActionLogs(root: dir)
+    let op = Operator(conversation: Live(), hands: FakeHands(), eyes: FakeEyes(), seconds: 15)
+    let path = try logs.prepare(task: op.taskID, run: op.runID)
+    let run = try EmbeddedRun(task: op.taskID, run: op.runID, goal: "private-goal", binding: "v1", seconds: 15, journal: path)
+    try run.fact(["kind": "start"])
+    let call: Object = ["id": "a", "name": "type", "arguments": ["text": "private-payload"]]
+    try run.fact(["kind": "tools", "calls": [call]])
+    try run.fact(["kind": "reviewed", "required": false])
+    let attempt = try run.startAttempt()
+    #expect(throws: EmbeddedRun.Invalid.self) { try run.startAttempt() }
+    #expect(try EmbeddedRun.inspect(task: op.taskID, journal: path).unsafe)
+    #expect(throws: EmbeddedRun.Invalid.self) { try EmbeddedRun.inspect(task: UUID(), journal: path) }
+    try run.fact(["kind": "result", "status": "performed", "message": "private-receipt"], attempt: attempt)
+    #expect(try logs.latest().contains("已派发"))
+    #expect(try Data(contentsOf: path).range(of: Data("private-".utf8)) == nil)
+    try logs.erase()
+    #expect(throws: EmbeddedRun.Invalid.self) { try EmbeddedRun.inspect(task: op.taskID, journal: path) }
+}
+
+@Test @MainActor func companionRaceAndLocalApprovalRedaction() async throws {
+    let live = Live(), hands = FakeHands()
+    hands.onReview = { _ in sampleReview("private-target") }
+    live.queue = [tools(("ask_user", ["question": "project?"])), tools(("click_element", ["id": 4]))]
+    let model = make(live, hands: hands)
+    let remote = Companion(model: model)
+    func command(_ id: String, _ text: String) throws -> Companion.Command {
+        let view = remote.view()
+        return Companion.Command(session: try #require(view["session"] as? String), id: id, action: "submit",
+                                 value: text, version: 1, cursor: try #require(view["cursor"] as? Int),
+                                 task: try #require(view["task"] as? String))
+    }
+    let start = try command("a", "query")
+    #expect(remote.apply(start))
+    try await waitFor { !model.prompt.isEmpty }
+    let reply = try command("b", "stale")
+    model.answerPrompt("mac")
+    #expect(!remote.apply(reply))
+    try await waitFor { model.awaitingLocalApproval }
+    let view = try JSONSerialization.data(withJSONObject: remote.view())
+    #expect(!String(decoding: view, as: UTF8.self).contains("private-target"))
+    let forbidden = try command("c", "yes")
+    #expect(!remote.apply(forbidden))
+    remote.revoke()
+    #expect(!remote.apply(start))
+    #expect(remote.view()["task"] == nil)
+    model.resolveLocalApproval(false)
+    #expect(hands.actions.isEmpty)
+}
+
+@Test @MainActor func configurationGenerationAndCredentialIsolation() throws {
+    let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let store = ConfigurationStore(file: folder.appending(path: "configuration.sqlite"))
+    var a = Profile(service: .qwen)
+    a.credentialID = UUID()
+    var b = a
+    b.credentialID = UUID()
+    let first = try Vault.account(a)
+    let second = try Vault.account(b)
+    #expect(first != second)
+    let one = try store.activate(a, credential: first, base: 0)
+    #expect(try one.current?.profile == a)
+    #expect(throws: EmbeddedRun.Invalid.self) { try store.activate(b, credential: second, base: 0) }
+    let two = try store.activate(b, credential: second, base: 1)
+    let old = try #require(two.previous)
+    #expect(try old.profile == a)
+    let three = try store.rollback(old, base: two.generation)
+    #expect(three.generation == 3)
+    #expect(try store.view().current?.profile == a)
+    try store.disable(credential: second)
+    #expect(try store.view().previous?.id != two.current?.id)
+    try store.disable(credential: first)
+    #expect(try store.view().disabled)
+    b.workspace = "new"
+    #expect(b.credentialID == nil)
+}
+
+@Test @MainActor func finishCannotProveReviewedActionSucceeded() async throws {
+    let live = Live(), hands = FakeHands()
+    live.queue = [tools(("click", ["coordinate": [50, 50]])), tools(("finish_task", ["message": "sent"]))]
+    hands.onReview = { _ in sampleReview("发送") }
+    let op = Operator(conversation: live, hands: hands, eyes: FakeEyes(), seconds: 20)
+    var approvals = 0
+    op.confirm = { _ in approvals += 1; return approvals == 1 }
+    await #expect(throws: Failure.self) { _ = try await op.run(.text("synthetic")) }
+    #expect(approvals == 2)
+    #expect(hands.actions.count == 1)
+    #expect(op.unsafeToRepeat)
+}

@@ -89,6 +89,14 @@ else
   pass "no-secrets-or-machine-paths"
 fi
 
+if grep -En 'TaskBudget\(|Narration\(|BatchPolicy\(|StallGuard\(|func (executeBatch|executeAction|endTurn)\(' Sources/Duplix/Operator.swift; then
+  fail "one-decision-loop" "Only embedded step may advance Run state."
+elif ! grep -q 'try EmbeddedRun(' Sources/Duplix/Operator.swift; then
+  fail "embedded-runtime" "Operator must use EmbeddedRun."
+else
+  pass "one-decision-loop"
+fi
+
 if [[ "$failures" -gt 0 ]]; then
   echo "Static lint failed with $failures violation(s)." >&2
   exit 1
@@ -102,6 +110,8 @@ fi
 # 7. Check both languages and link the tested Rust core into the Swift host.
 export PATH="$PATH:$HOME/.cargo/bin"
 cargo fmt --check
+cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
+python3 scripts/replay.py
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ./scripts/build-rust.sh
@@ -111,6 +121,9 @@ pass "swift-test-warnings-as-errors"
 # 8. Verify standalone probe scripts stay compile-clean with the current source file graph.
 Tests/Interaction/run.sh --build-only
 Tests/Live/run.sh --build-only
+Tests/G2/run.sh --build-only
+node --test Tests/G2/paired.mjs Tests/G2/loopback.mjs
+(cd prototypes/even-g2 && npm test)
 pass "standalone-probes-build"
 
 echo "ALL LINT AND CONTRACT CHECKS PASSED."

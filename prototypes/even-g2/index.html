@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Duplix · Even G2</title>
+  <link rel="stylesheet" href="style.css" />
+  <main>
+    <header>
+      <svg viewBox="0 0 40 40" width="34" height="34" fill="currentColor" aria-hidden="true">
+        <path opacity=".48" d="m11 11 28 11-12 5-5 12z" />
+        <path d="M1 1 29 12 17 17 12 29Z" />
+      </svg>
+      <b>Duplix</b><span class="badge">G2</span>
+      <small id="connection">正在连接</small>
+    </header>
+    <section id="preview" hidden><canvas width="576" height="288"></canvas></section>
+    <div class="status"><i></i><i></i><i></i><i></i><i></i><span id="phase">等待指令</span></div>
+    <form>
+      <textarea
+        autofocus
+        aria-label="输入指令"
+        placeholder="想让 Duplix 做什么？"
+        maxlength="180"
+        rows="2"
+      ></textarea>
+      <div class="send">
+        <span>键盘输入 · Enter 发送</span><button id="send" aria-label="发送" disabled>↑</button>
+      </div>
+    </form>
+    <div class="caption"><span id="label">试试这些指令</span><span>点击发送</span></div>
+    <section id="hints"></section>
+    <nav>
+      <button data-action="up" aria-label="向上">↑</button>
+      <button data-action="down" aria-label="向下">↓</button>
+      <button data-action="click">选择</button>
+      <button data-action="back">返回</button>
+      <button data-action="stop">停止</button>
+    </nav>
+    <footer>
+      <span>本地模拟 · 仅使用虚构数据</span><button data-action="reset">重置会话</button>
+    </footer>
+  </main>
+  <script type="module" src="app.js"></script>
+</html>

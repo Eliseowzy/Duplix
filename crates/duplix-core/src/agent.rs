@@ -3,7 +3,7 @@ use crate::action::Action;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
-#[derive(Deserialize, Serialize, Default)]
+#[derive(Deserialize, Serialize, Default, Debug, PartialEq, Eq, Clone)]
 pub struct Narration {
     last: String,
     count: u8,
@@ -48,8 +48,7 @@ impl Narration {
 
 pub const MAX_STEPS: u32 = 100;
 pub const MAX_DEFERS: u32 = 20;
-#[repr(C)]
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, Deserialize, Serialize, Debug, PartialEq, Eq)]
 pub struct Budget {
     pub steps: u32,
     pub defers: u32,
@@ -92,7 +91,7 @@ pub fn matches(a: &[u8], b: &[u8], tolerance: i64, fraction: f64) -> bool {
     true
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Observation {
     #[serde(with = "samples")]
     pub fingerprint: Vec<u8>,
@@ -116,12 +115,12 @@ impl Observation {
     fn same_pixels(&self, other: &Self) -> bool {
         matches(&self.fingerprint, &other.fingerprint, 12, 0.003)
     }
-    fn unchanged(&self, other: &Self) -> bool {
+    pub(crate) fn unchanged(&self, other: &Self) -> bool {
         (self.ui.is_none() || other.ui.is_none() || self.ui == other.ui) && self.same_pixels(other)
     }
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Default, Deserialize, Serialize, Debug, PartialEq, Eq, Clone)]
 pub struct StallGuard {
     streak: usize,
     history: VecDeque<(Action, Observation)>,
@@ -262,7 +261,7 @@ impl StallGuard {
 
 /// A batch cannot resume after a question, approval or deferred input.
 /// Native hosts report receipts, but never choose which trailing actions to skip.
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Default, Deserialize, Serialize, Debug, PartialEq, Eq, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Batch {
     pub skip: Option<String>,
@@ -272,7 +271,7 @@ pub struct Batch {
     pub performed: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, Debug, PartialEq, Eq, Clone)]
 #[serde(rename_all = "camelCase")]
 pub enum Receipt {
     Performed,

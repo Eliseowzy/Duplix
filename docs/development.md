@@ -10,7 +10,7 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-构建桌面应用和运行 Swift 测试还需要 macOS 14 或更高版本及带 Swift 6 工具链的 Xcode。完整检查需要 Rust 的 rustfmt 和 Clippy。
+构建桌面应用和运行 Swift 测试还需要 macOS 14 或更高版本及带 Swift 6 工具链的 Xcode。完整检查还需要 Rust 的 rustfmt、Clippy、Python 3、Node.js 22+ 和 npm。
 
 ## 日常检查
 
@@ -18,7 +18,7 @@ cargo test --locked
 ./scripts/lint.sh
 ```
 
-[检查脚本](../scripts/lint.sh)会检查无障碍访问、合成事件、日志和常见密钥格式，随后运行 Rust 格式检查、Clippy 和测试，编译 Rust 静态库，将 Swift 警告视为错误运行单元测试，最后编译两个独立探针。无需提供模型密钥。只检查静态规则可用 `./scripts/lint.sh --static`，只运行某个测试可用：
+[检查脚本](../scripts/lint.sh)会检查无障碍访问、合成事件、日志和常见密钥格式，随后运行 Rust 格式检查、Clippy 和测试，编译 Rust 静态库，将 Swift 警告视为错误运行单元测试，最后编译 Live、Interaction 和 G2 宿主，运行合成 G2 测试。回环测试仅监听 127.0.0.1 随机端口。无需提供模型密钥。只检查静态规则可用 `./scripts/lint.sh --static`，只运行某个测试可用：
 
 ```sh
 ./scripts/build-rust.sh
@@ -36,7 +36,7 @@ swift test --filter urlShortenerStripsTrackingNoiseAndPreservesMeaningfulParams
 open .build/app/Duplix.app
 ```
 
-[构建脚本](../build.sh)会替换输出目录中的同名 Duplix.app。默认构建当前架构，可用 `DUPLIX_ARCH=universal` 构建通用版本，也接受 `arm64` 和 `x86_64`。通用版本需要同时安装两个 Rust 目标，使用 rustup 时可运行 `rustup target add aarch64-apple-darwin x86_64-apple-darwin`。默认会查找本机可用的签名身份，找不到时使用临时签名。以下命令可显式使用临时签名验证打包，不会执行公证或发布：
+[构建脚本](../build.sh)在隔离目录签名、核对版本并在兼容架构上运行内核自检，然后替换输出目录中的同名 Duplix.app，旧产物保存在同级隐藏目录。默认构建当前架构，可用 `DUPLIX_ARCH=universal` 构建通用版本，也接受 `arm64` 和 `x86_64`。通用版本需要同时安装两个 Rust 目标，使用 rustup 时可运行 `rustup target add aarch64-apple-darwin x86_64-apple-darwin`。默认会查找本机可用的签名身份，找不到时使用临时签名。以下命令可显式使用临时签名验证打包，不会执行公证或发布：
 
 ```sh
 DUPLIX_SIGNING_IDENTITY=- ./build.sh .build/check

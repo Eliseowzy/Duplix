@@ -45,12 +45,19 @@ import DuplixCore
     }
     @Published var elapsed = 0
     private var startedAt: Date?
-    private(set) var lastTextGoal = ""
+    private var retryGoal: (task: UUID, text: String)?
+    private(set) var taskID = UUID()
+    private var voiceRun: UUID?
+    private var pendingProfile: Profile?
+    private var pendingMinutes: Int?
 
     var canRetry: Bool {
-        !busy && !recording && !config && !status.isEmpty && !lastTextGoal.isEmpty
+        !busy && !recording && !config && !status.isEmpty && retryGoal != nil
     }
 
+    @Published var journalEnabled = UserDefaults.standard.bool(forKey: "duplix.journal.v1") {
+        didSet { UserDefaults.standard.set(journalEnabled, forKey: "duplix.journal.v1") }
+    }
     var showHistory: (() -> Void)?
     var hidePanel: (() -> Void)?
     var quitApp: (() -> Void)?
@@ -168,7 +175,7 @@ import DuplixCore
         interrupt("")
         draft = ""
         question = ""
-        lastTextGoal = ""
+        retryGoal = nil
         answer = ""
         secret = ""
         status = ""
@@ -179,6 +186,7 @@ import DuplixCore
     private func releaseSession() {
         connection?.close()
         connection = nil
+        if activeOperator?.unsafeToRepeat == true { retryGoal = nil }
         activeOperator = nil
         hands.releaseAll()
         desktop?.restoreParkedCursor()
@@ -226,8 +234,8 @@ import DuplixCore
     }
 
     func retry() {
-        guard canRetry else { return }
-        start(.text(lastTextGoal))
+        guard canRetry, let retryGoal else { return }
+        start(.text(retryGoal.text), task: retryGoal.task)
     }
 
     // MARK: Tasks
@@ -275,14 +283,14 @@ import DuplixCore
 
     func acceptConsent() {
         guard consentNeeded, let pending else { return }
-        guard let recipient, recipient == pendingRecipient else {
+        guard let recipient, recipient == pendingRecipient, pendingProfile == profile, pendingMinutes == minutes else {
             interrupt("接收方已变更，请重新提交任务")
             return
         }
         consentStore.set(recipient, forKey: Self.consentKey)
         consentNeeded = false
         self.pending = nil
-        start(pending)
+        start(pending, task: taskID)
     }
 
     func revokeConsent() {
@@ -291,22 +299,25 @@ import DuplixCore
         if consentNeeded || busy || recording { interrupt() }
     }
 
-    func start(_ input: Input) {
+    func start(_ input: Input, task: UUID = UUID()) {
         if let issue = configurationIssue { status = "右键打开模型设置 · " + issue; return }
         let auto = continuous
         interrupt("")
+        taskID = task
         if case .text(let goal) = input {
             question = goal
-            lastTextGoal = goal
+            retryGoal = (taskID, goal)
         } else {
             question = "语音指令"
-            lastTextGoal = ""
+            retryGoal = nil
         }
         answer = ""
         showResults?(nil)
         guard hasConsent else {
             pending = input
             pendingRecipient = recipient
+            pendingProfile = profile
+            pendingMinutes = minutes
             consentNeeded = true
             return
         }
@@ -328,6 +339,8 @@ import DuplixCore
             return
         }
         let approvedProfile = profile
+        let approvedSeconds = minutes * 60
+        let logActions = desktop != nil && journalEnabled
         (eyes as? Screen)?.maxBytes = approvedProfile.service == .qwen ? 180_000 : 360_000
         if historyEnabled() {
             history = RunRecorder(store: historyStore, goal: question, profile: profile)
@@ -343,10 +356,22 @@ import DuplixCore
                     assistant.interrupt("接收方或授权已变更，请重新提交任务")
                     return
                 }
+                if assistant.desktop != nil {
+                    let settings = try ConfigurationStore.local.view()
+                    if let selected = settings.current {
+                        guard !settings.disabled, try selected.profile == approvedProfile else {
+                            throw Failure.stalled("模型配置或凭据已变更，请重新核对设置")
+                        }
+                    }
+                }
                 let conversation = try assistant.connect(approvedProfile, nil)
                 assistant.connection = conversation
-                let op = Operator(conversation: conversation, hands: assistant.hands, eyes: assistant.eyes, seconds: assistant.minutes * 60,
+                let op = Operator(conversation: conversation, hands: assistant.hands, eyes: assistant.eyes, seconds: approvedSeconds,
                                   interruption: assistant.interruption)
+                op.taskID = task
+                if logActions {
+                    op.journal = try ActionLogs.local.prepare(task: task, run: op.runID)
+                }
                 op.history = assistant.history
                 assistant.activeOperator = op
                 op.ask = { [weak assistant] question in await assistant?.ask(question) }
@@ -398,7 +423,10 @@ import DuplixCore
             status = "当前模型暂不支持语音输入，请直接输入文字"
             return
         }
+        guard !requesting, !recording else { return }
         let steering = busy && activeOperator != nil
+        voiceRun = steering ? activeOperator?.runID : nil
+        if steering { activeOperator?.beginSupplement() }
         if !steering && (recording || !automatic) { interrupt("") }
         lastInput = Date()
         continuous = automatic
@@ -408,25 +436,41 @@ import DuplixCore
             let granted = await AVCaptureDevice.requestAccess(for: .audio)
             guard id == epoch, requesting else { return }
             requesting = false
-            guard granted else { status = "麦克风不可用，仍可输入文字"; return }
+            guard granted else {
+                if steering { interrupt("无法取得补充语音，任务已停止") }
+                else { status = "麦克风不可用，仍可输入文字" }
+                return
+            }
             do {
                 try mic.start(rate: Wire(profile).rate, automatic: automatic)
                 recording = true
                 if !steering { status = automatic ? "正在听 · 说完自动发送" : "正在录音" }
                 micTimeout = Task {
                     try? await Task.sleep(for: .seconds(30))
-                    if !Task.isCancelled && recording { mic.stop(); recording = false }
+                    if !Task.isCancelled && recording {
+                        if steering { interrupt("补充录音超时，任务已停止") }
+                        else { mic.stop(); recording = false }
+                    }
                 }
-            } catch { status = "无法启动麦克风" }
+            } catch {
+                if steering { interrupt("无法取得补充语音，任务已停止") }
+                else { status = "无法启动麦克风" }
+            }
         }
     }
 
     func endVoice() {
+        if requesting && voiceRun != nil { interrupt("已取消补充录音，任务已停止"); return }
         requesting = false
         guard recording else { return }
         recording = false
         micTimeout?.cancel()
-        guard let bytes = mic.stop() else { if !busy { interrupt("录音过短或不可用，请重试") }; return }
+        defer { voiceRun = nil }
+        guard let bytes = mic.stop() else { interrupt("录音过短或不可用，请重试"); return }
+        if let voiceRun, voiceRun != activeOperator?.runID {
+            status = "原任务已结束，补充语音已丢弃"
+            return
+        }
         if steer(bytes) {
             if continuous { beginVoice(automatic: true) }
             return

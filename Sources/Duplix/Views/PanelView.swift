@@ -94,7 +94,7 @@ struct PanelView: View {
                                 if model.canRetry {
                                     Button { model.retry() } label: { Image(systemName: "arrow.clockwise") }
                                         .buttonStyle(.plain)
-                                        .help("重试「\(model.lastTextGoal)」")
+                                        .help("重试「\(model.question)」")
                                         .accessibilityLabel("重试")
                                 }
                                 Button { model.answer = ""; model.status = "" } label: { Image(systemName: "xmark") }

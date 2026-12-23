@@ -1,0 +1,14 @@
+{
+  "initial":{"rules":1,"run":"r","task":"t","goal":"compare","binding":"v1","millis":1000,"steps":3},
+  "events":[
+    {"elapsed_ms":1,"event":{"kind":"start"}},
+    {"elapsed_ms":2,"event":{"kind":"reads","queries":["a","b","c"]}},
+    {"elapsed_ms":3,"event":{"kind":"read_result","id":1,"value":"B"}},
+    {"elapsed_ms":4,"event":{"kind":"read_result","id":2,"value":"C"}},
+    {"elapsed_ms":5,"event":{"kind":"read_result","id":0,"value":"A"}},
+    {"elapsed_ms":6,"event":{"kind":"end","output":"","speech":false}},
+    {"elapsed_ms":0,"event":{"kind":"end","output":"ok","speech":false}},
+    {"elapsed_ms":0,"event":{"kind":"end","output":"","speech":false}},
+    {"elapsed_ms":0,"event":{"kind":"cleaned"}}
+  ]
+}

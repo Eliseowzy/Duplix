@@ -11,7 +11,8 @@ extension Profile {
 
 extension Assistant {
     static func savedProfile() -> Profile {
-        UserDefaults.standard.data(forKey: "duplix.profile").flatMap { try? JSONDecoder().decode(Profile.self, from: $0) } ?? Profile()
+        if let active = try? ConfigurationStore.local.view().current?.profile { return active }
+        return UserDefaults.standard.data(forKey: "duplix.profile").flatMap { try? JSONDecoder().decode(Profile.self, from: $0) } ?? Profile()
     }
 
     var draftKey: String { secret.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -54,20 +55,48 @@ extension Assistant {
     func save() {
         if let issue = configurationIssue { status = issue; return }
         do {
-            let account = try Vault.account(profile)
-            if !secret.isEmpty { try Vault.save(draftKey, for: account) } else { _ = try Vault.secret(for: profile) }
+            let store = ConfigurationStore.local
+            let prior = try store.view()
+            var candidate = profile
+            if !secret.isEmpty { candidate.credentialID = UUID() }
+            let account = try Vault.account(candidate)
+            if !secret.isEmpty { try Vault.save(draftKey, for: account) }
+            _ = try Vault.secret(for: candidate)
+            let active = try store.activate(candidate, credential: account, base: prior.generation)
+            guard let selected = try active.current?.profile else { throw Failure.protocolError }
+            profile = selected
             if !hasConsent { revokeConsent() }
-            UserDefaults.standard.set(try JSONEncoder().encode(profile), forKey: "duplix.profile")
             secret = ""
             status = "已保存模型设置"
             config = false
         } catch {
-            status = secret.isEmpty ? "未能读取已保存的密钥，请填写 API Key" : "未能保存密钥，请检查本机钥匙串权限"
+            status = "未能核实密钥或激活配置，请检查钥匙串和配置版本"
         }
     }
 
+    func rollback() {
+        do {
+            let store = ConfigurationStore.local
+            let view = try store.view()
+            guard let previous = view.previous else { status = "没有可用的上一版配置"; return }
+            let candidate = try previous.profile
+            _ = try Vault.secret(for: candidate)
+            _ = try store.rollback(previous, base: view.generation)
+            profile = candidate
+            secret = ""
+            if !hasConsent { revokeConsent() }
+            status = "已回退，下次任务将采用上一版配置"
+        } catch { status = "无法核实上一版配置或凭据，已保留当前配置" }
+    }
+
     func forget() {
-        do { try Vault.forget(Vault.account(profile)); secret = ""; status = "已清除当前模型的密钥" }
+        do {
+            let account = try Vault.account(profile)
+            try ConfigurationStore.local.disable(credential: account)
+            try Vault.forget(account)
+            secret = ""
+            status = "已清除当前模型的密钥"
+        }
         catch { status = "无法清除，请检查钥匙串" }
     }
 

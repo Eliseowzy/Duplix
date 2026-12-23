@@ -192,9 +192,7 @@ fn point(v: &Value) -> Result<(i64, i64), String> {
     Ok((check(x)?, check(y)?))
 }
 
-pub(crate) fn prefix(s: &str, n: usize) -> String {
-    s.graphemes(true).take(n).collect()
-}
+use duplix_types::prefix;
 
 impl Action {
     pub fn parse(name: &str, a: &Value) -> Result<Self, String> {

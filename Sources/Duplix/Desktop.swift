@@ -76,6 +76,7 @@ extension TextInputTarget {
     let sharedPointer: SharedPointerState
     let accessibility: AccessibilityContext?
     private let source: CGEventSource?
+    private(set) var postedInput = false
     private var heldButtons: [(CGMouseButton, CGPoint)] = []
     private var heldKeys: [CGKeyCode] = []
     private var heldModifiers: [(CGEventFlags, CGKeyCode)] = []
@@ -203,7 +204,7 @@ extension TextInputTarget {
             label = hit?.name
             role = hit?.role ?? ""
         case .clickElement(let id), .typeElement(let id, _, _):
-            guard case .ready(let entry, let fresh) = try resolveLiveElement(id: id) else {
+            guard case .ready(let entry, let fresh) = try resolveLiveElement(id: id, on: shot) else {
                 throw DeferredAction(reason: "Target #\(id) changed. Inspect the current interface.")
             }
             pid = fresh.pid
@@ -259,6 +260,7 @@ extension TextInputTarget {
     }
 
     func perform(_ action: ComputerAction, on shot: Shot, approval: ActionReview?) async throws -> ActionReceipt {
+        postedInput = false
         guard AXIsProcessTrusted() else { throw Failure.permissions }
         try Task.checkCancellation()
         if let displayID = shot.displayID, action.scope == .mouseButton || action.scope == .pointer {
@@ -369,6 +371,7 @@ extension TextInputTarget {
     private func post(_ event: CGEvent?) {
         guard let event else { return }
         event.setIntegerValueField(.eventSourceUserData, value: duplixEventTag)
+        postedInput = true
         event.post(tap: .cghidEventTap)
     }
 
@@ -559,7 +562,10 @@ extension TextInputTarget {
         case unavailable(String)
     }
 
-    private func resolveLiveElement(id: Int) throws -> ElementResolution {
+    private func resolveLiveElement(id: Int, on shot: Shot) throws -> ElementResolution {
+        guard accessibility?.observation == shot.capturedAt else {
+            throw DeferredAction(reason: "The observation changed. Inspect the new frame.")
+        }
         guard let entry = accessibility?.lookup(id: id) else {
             return .unavailable("Element #\(id) is not in the current UI elements list. Check the latest list or call inspect_ui.")
         }
@@ -587,7 +593,7 @@ extension TextInputTarget {
     private func performClickElement(id: Int, on shot: Shot, approval: ActionReview?) async throws -> ActionReceipt {
         let entry: LiveUIElement
         let fresh: ElementSnapshot
-        switch try resolveLiveElement(id: id) {
+        switch try resolveLiveElement(id: id, on: shot) {
         case .ready(let live, let snap): (entry, fresh) = (live, snap)
         case .unavailable(let message): return ActionReceipt(message)
         }
@@ -619,7 +625,7 @@ extension TextInputTarget {
     private func performTypeElement(id: Int, text: String, enter: Bool, on shot: Shot, approval: ActionReview?) async throws -> ActionReceipt {
         let entry: LiveUIElement
         let fresh: ElementSnapshot
-        switch try resolveLiveElement(id: id) {
+        switch try resolveLiveElement(id: id, on: shot) {
         case .ready(let live, let snap): (entry, fresh) = (live, snap)
         case .unavailable(let message): return ActionReceipt(message)
         }
@@ -727,4 +733,33 @@ extension TextInputTarget {
         }
         return "Opened \(appName)" + (app.isActive ? "; it is frontmost." : ".")
     }
+}
+
+/// Serializes real desktop ownership across app copies and native probes.
+/// An older build need not understand the lock, so also check running bundle IDs.
+final class DesktopLease {
+    private let descriptor: Int32
+
+    static func checkPeers() throws {
+        let peers = NSRunningApplication.runningApplications(withBundleIdentifier: "app.duplix.mac")
+        guard !peers.contains(where: { $0.processIdentifier != getpid() && !$0.isTerminated }) else {
+            throw Failure.stalled("检测到另一个 Duplix 实例，请先退出旧版本")
+        }
+    }
+
+    init(directory: URL = URL.applicationSupportDirectory.appending(path: "Duplix")) throws {
+        try Self.checkPeers()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        let fd = open(directory.appending(path: "desktop.lock").path,
+                      O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw Failure.permissions }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            close(fd)
+            throw Failure.stalled("桌面已由另一个任务占用")
+        }
+        descriptor = fd
+    }
+
+    deinit { close(descriptor) }
 }

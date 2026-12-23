@@ -15,7 +15,7 @@ Duplix 是一款开源桌面助手，目前支持 macOS。按下 <kbd>⌃</kbd> 
 
 *界面演示使用 Duplix 的悬浮条和结果卡片组件，通知与回答均为虚构示例。*
 
-[Rust 核心](crates/duplix-core/src/lib.rs)负责模型协议、工具动作、任务策略和控件排序，可单独运行 `cargo test --locked`。桌面客户端仍使用 macOS 原生界面、权限和输入接口。详见[架构](docs/architecture.md)。
+当前开发分支使用[嵌入式 Rust 运行时](crates/duplix-runtime/src/lib.rs)，可运行 `cargo test --locked` 检查决策、提交、协议与恢复行为。[实施进度](spec/implementation.md)列出了尚未放行的能力。桌面客户端仍使用 macOS 原生界面、权限和输入接口。详见[架构](docs/architecture.md)。
 
 ## 可以试试这些指令
 

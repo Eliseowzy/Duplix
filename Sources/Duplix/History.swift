@@ -197,3 +197,43 @@ private final class RunWriter: @unchecked Sendable {
         writer.checkpoint(run)
     }
 }
+
+/// This store is separate from optional user history and its seven-day pruning.
+struct ActionLogs {
+    static let local = ActionLogs(root: URL.applicationSupportDirectory.appending(path: "Duplix/ActionLogs-v1"))
+    let root: URL
+
+    private var tombstone: URL { root.deletingLastPathComponent().appending(path: "." + root.lastPathComponent + "-deleting") }
+
+    private func finishErase() throws {
+        if FileManager.default.fileExists(atPath: tombstone.path) {
+            try FileManager.default.removeItem(at: tombstone)
+        }
+    }
+
+    func prepare(task: UUID, run: UUID) throws -> URL {
+        try finishErase()
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        return root.appending(path: task.uuidString + "_" + run.uuidString + ".sqlite")
+    }
+
+    @MainActor func latest() throws -> String {
+        let files = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: [.creationDateKey])
+        let ordered = try files.filter { $0.pathExtension == "sqlite" }.map {
+            ($0, try $0.resourceValues(forKeys: [.creationDateKey]).creationDate ?? .distantPast)
+        }.sorted { $0.1 > $1.1 }
+        guard let url = ordered.first?.0,
+              let task = UUID(uuidString: String(url.lastPathComponent.prefix(36))) else { throw Failure.protocolError }
+        let summary = try EmbeddedRun.inspect(task: task, journal: url)
+        let note = summary.unsafe ? "有已派发操作，请先核对外部结果" : "没有记录到已派发的写入"
+        return "任务 \(task.uuidString.prefix(8)) · \(summary.attempts) 次尝试 · " + note
+    }
+
+    func erase() throws {
+        try finishErase()
+        guard FileManager.default.fileExists(atPath: root.path) else { return }
+        try FileManager.default.moveItem(at: root, to: tombstone)
+        try FileManager.default.removeItem(at: tombstone)
+    }
+}
