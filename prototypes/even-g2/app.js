@@ -64,6 +64,11 @@ function control(action) {
     if (action === 'click') return send('select', current.items[current.index].id)
   }
   if (ticket && current?.kind === 'detail' && action === 'click') return send('back')
+  if (ticket && current?.kind === 'detail' && (action === 'up' || action === 'down')) {
+    current.page = (current.page || 0) + (action === 'up' ? -1 : 1)
+    display(current)
+    return
+  }
   if (ticket && current?.kind === 'list' && action === 'back') return send('reset')
   if (ticket && action === 'back' && current?.kind !== 'detail') {
     field.value = ''
@@ -157,6 +162,7 @@ source.onmessage = (e) => {
   }
   if (ticket && current && next.session === current.session && next.cursor < current.cursor) return
   if (ticket && next.kind === 'list') next.index = Math.max(0, next.items.findIndex((i) => i.id === selectedId))
+  if (ticket && next.kind === 'detail' && current?.kind === 'detail' && current.item === next.item) next.page = current.page
   if (ticket && current?.session !== next.session) { selectedId = undefined; unconfirmedStop = undefined }
   current = next
   display(next)

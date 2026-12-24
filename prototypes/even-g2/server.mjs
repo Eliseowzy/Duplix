@@ -1,13 +1,11 @@
 import { createServer } from 'node:http'
 import { readFile } from 'node:fs/promises'
-import { createAgent } from './agent.mjs'
-
 import { createNative } from './native.mjs'
 import { randomUUID } from 'node:crypto'
 
-const desktop = process.env.DUPLIX_DESKTOP === '1'
-if (desktop && process.env.DUPLIX_SIMULATION === '1') throw Error('Choose exactly one host')
-export const ticket = desktop || process.env.DUPLIX_SIMULATION === '1' ? randomUUID() : ''
+// The real Duplix app is the default host. DUPLIX_SIMULATION=1 selects the synthetic test host.
+const desktop = process.env.DUPLIX_SIMULATION !== '1'
+export const ticket = randomUUID()
 let revoked = false
 const sockets = new Set()
 let frame
@@ -20,8 +18,7 @@ function publish(state) {
     else if (!response.write(frame)) response.destroy()
   }
 }
-const native = ticket ? createNative(publish, desktop) : null
-const act = native ? null : createAgent(publish)
+const native = createNative(publish, desktop)
 const assets = {
   '/': ['index.html', 'text/html'],
   '/app.js': ['app.js', 'text/javascript'],
@@ -29,7 +26,7 @@ const assets = {
   '/style.css': ['style.css', 'text/css'],
   '/sdk.js': ['node_modules/@evenrealities/even_hub_sdk/dist/index.js', 'text/javascript'],
 }
-const port = Number(process.env.PORT || 5187)
+const port = Number(process.env.PORT || 0)
 export let url = 'http://127.0.0.1:' + port
 export const server = createServer(async (req, res) => {
   const fail = (code) => {
@@ -44,7 +41,7 @@ export const server = createServer(async (req, res) => {
   const path = req.url.split('?')[0]
   res.setHeader('Cache-Control', 'no-store')
   if (revoked && (path === '/events' || path === '/action')) return fail(403)
-  if (native && (path === '/events' || path === '/action') &&
+  if ((path === '/events' || path === '/action') &&
       new URL(req.url, url).searchParams.get('ticket') !== ticket) return fail(403)
   if (req.method === 'GET' && path === '/events') {
     if (sockets.size >= 16) return fail(429)
@@ -67,12 +64,10 @@ export const server = createServer(async (req, res) => {
         if (body.length > 2048) return fail(413)
       }
       const command = JSON.parse(body)
-      const { action, value = '' } = command
+      const { value = '' } = command
       if (typeof value !== 'string' || value.length > 180) return fail(400)
-      if (native) {
-        const result = await native.command(command)
-        if (result !== 200) return fail(result)
-      } else act(action, value)
+      const result = await native.command(command)
+      if (result !== 200) return fail(result)
       res.end(frame)
     } catch {
       fail(400)
@@ -89,8 +84,8 @@ export const server = createServer(async (req, res) => {
     fail(500)
   }
 })
-server.on('close', () => native?.close())
-server.on('error', () => native?.close())
+server.on('close', () => native.close())
+server.on('error', () => native.close())
 server.listen(port, '127.0.0.1', () => {
   url = 'http://127.0.0.1:' + server.address().port
   console.log('Duplix  ' + url)

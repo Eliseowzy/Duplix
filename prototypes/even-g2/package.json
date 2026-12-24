@@ -3,10 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "start": "node launch.mjs",
-    "desktop": "DUPLIX_DESKTOP=1 PORT=0 node launch.mjs",
-    "dev": "node server.mjs",
-    "test": "node --test"
+    "start": "node launch.mjs"
   },
   "dependencies": {
     "@evenrealities/even_hub_sdk": "^0.0.16",

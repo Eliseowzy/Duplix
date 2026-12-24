@@ -21,7 +21,7 @@ export function draw(canvas, s) {
     ink(v)
     ctx.fillText(str, x, y)
   }
-  function lines(str, y, size, count, tail = false) {
+  function wrap(str, size) {
     font(size)
     const result = []
     let line = ''
@@ -33,6 +33,10 @@ export function draw(canvas, s) {
       if (ch !== '\n') line += ch
     }
     result.push(line)
+    return result
+  }
+  function lines(str, y, size, count, tail = false) {
+    const result = wrap(str, size)
     const visible = tail ? result.slice(-count) : result.slice(0, count)
     if (!tail && result.length > count) visible[count - 1] += '…'
     visible.forEach((t, i) => write(t, 32, y + i * (size + 10), size))
@@ -64,10 +68,13 @@ export function draw(canvas, s) {
     })
     foot('上下滑动选择     单击打开     双击返回')
   } else if (s.kind === 'detail') {
+    const all = wrap([s.text, ...(s.lines || [])].join('\n'), 26)
+    const pages = Math.max(1, Math.ceil(all.length / 4))
+    s.page = Math.max(0, Math.min(s.page || 0, pages - 1))
     head(s.title)
-    write(s.text, 32, 119, 31, 255, 514, 600)
-    s.lines.forEach((line, i) => write(line, 32, 169 + i * 38, 24, 210))
-    foot(s.session ? '单击返回结果列表' : '输入追问，或单击返回')
+    if (pages > 1) write(s.page + 1 + ' / ' + pages, 462, 46, 20, 185, 105)
+    all.slice(s.page * 4, s.page * 4 + 4).forEach((t, i) => write(t, 32, 112 + i * 36, 26, 255))
+    foot(pages > 1 ? '上下滑动翻页     单击返回' : s.session ? '单击返回结果列表' : '输入追问，或单击返回')
   } else if (s.kind === 'card') {
     head(s.title)
     lines(s.text, 114, 26, 4)

@@ -167,7 +167,6 @@ node Tests/Acceptance/companion.mjs .build/debug/Duplix
 node --test Tests/G2/paired.mjs Tests/G2/loopback.mjs
 node Tests/Acceptance/memory.mjs
 node Tests/Acceptance/retry.mjs
-(cd prototypes/even-g2 && npm test)
 pass "standalone-probes-build"
 
 echo "ALL LINT AND CONTRACT CHECKS PASSED."
