@@ -15,7 +15,7 @@ Duplix 是一款开源桌面助手，目前支持 macOS。按下 <kbd>⌃</kbd> 
 
 *界面演示使用 Duplix 的悬浮条和结果卡片组件，通知与回答均为虚构示例。*
 
-当前开发分支使用[嵌入式 Rust 运行时](crates/duplix-runtime/src/lib.rs)，可运行 `cargo test --locked` 检查决策、提交、协议与恢复行为。[实施进度](spec/implementation.md)列出了尚未放行的能力。桌面客户端仍使用 macOS 原生界面、权限和输入接口。详见[架构](docs/architecture.md)。
+Duplix 0.5.0 使用[嵌入式 Rust 运行时](crates/duplix-runtime/src/lib.rs)，可运行 `cargo test --locked` 检查决策、提交、协议与恢复行为。[开发阶段的验收记录](spec/acceptance.md)列出了当时的验证范围。桌面客户端仍使用 macOS 原生界面、权限和输入接口。详见[架构](docs/architecture.md)。
 
 ## 可以试试这些指令
 
@@ -30,7 +30,13 @@ Duplix 是一款开源桌面助手，目前支持 macOS。按下 <kbd>⌃</kbd> 
 
 ## 快速开始
 
-### 1. 从源码构建
+### 1. 安装或从源码构建
+
+[下载 Duplix 0.5.0 通用版 DMG](https://github.com/Eliseowzy/Duplix/releases/download/v0.5.0/Duplix-0.5.0-universal.dmg) · [更新说明与校验文件](https://github.com/Eliseowzy/Duplix/releases/tag/v0.5.0)
+
+支持 macOS 14 及以上版本的 Apple 芯片和 Intel Mac。先退出旧版，再打开 DMG，将 Duplix 拖到「应用程序」。从 0.4.0 升级后，请重新核对并保存模型设置，确认授权。请勿同时运行两个版本。
+
+**从源码构建**
 
 准备好 macOS 14 或更高版本、包含 Swift 6 工具链的 Xcode 和稳定版 Rust（含 Cargo）。首次构建会按 `Cargo.lock` 获取依赖。构建和本地测试无需密钥，连接模型时再配置 API Key。下载并解压源码或克隆仓库，在含有 `Package.swift` 的项目目录运行：
 
