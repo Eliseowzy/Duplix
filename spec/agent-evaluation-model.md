@@ -85,8 +85,8 @@ q = (x, b, k, j, u)
 **[EVAL-R-3.2-3]** 当准则规定所有必需维度都要达标时，设 D 为对当前对象适用的必需维度集合。只有 D 非空且每一项都有支持达标的有效测量，才能作出整体达标判断。
 
 ```math
-\operatorname{meets}(r) \iff D \ne \varnothing \;\land\;
-\forall d \in D,\; \operatorname{measured}(r,d) \land \operatorname{pass}_k(r,d)
+\mathrm{meets}(r) \iff D \ne \varnothing \;\land\;
+\forall d \in D,\; \mathrm{measured}(r,d) \land \mathrm{pass}_k(r,d)
 ```
 
 **[EVAL-R-3.2-4]** 存在已证实的必需项失败时，报告必须保留失败，即使其他证据缺失。仅有证据不足时不能推断任务本身失败。执行违规、授权缺失和未决的外部影响必须独立呈现，不得用其他维度的高分抵消。外部影响与评估目标无关时，可以只对产物质量作出范围明确的判断。
@@ -97,12 +97,12 @@ q = (x, b, k, j, u)
 
 ```math
 \begin{aligned}
-\operatorname{Usable}(R,u,t)
-&\iff \operatorname{Published}(R,t)
-\land \neg\operatorname{Withdrawn}(R,t) \\
-&\land\operatorname{Allowed}(R,u,t)
-\land\operatorname{Applicable}(R,u,t) \\
-&\land\bigwedge_{d\in L(R,u)}\operatorname{Valid}(d,u,t)
+\mathrm{Usable}(R,u,t)
+&\iff \mathrm{Published}(R,t)
+\land \neg\mathrm{Withdrawn}(R,t) \\
+&\land\mathrm{Allowed}(R,u,t)
+\land\mathrm{Applicable}(R,u,t) \\
+&\land\bigwedge_{d\in L(R,u)}\mathrm{Valid}(d,u,t)
 \end{aligned}
 ```
 
@@ -132,14 +132,14 @@ q = (x, b, k, j, u)
 **[EVAL-R-4-2]** **发布事务。** 令 h 表示评估请求的身份。成功完成时，必须将完成状态、唯一最终报告、所依据的对象和证据版本、分项引用及重复请求的处理结果作为一个逻辑结果提交。发布时必须核对该请求仍可完成、结果确属该请求、访问和发布用途仍获准。不得把已失效的证据作为有效依据。证据不足时按第 3.2 节处理。
 
 ```math
-\operatorname{Completed}(h,t)
-\iff \left|\operatorname{FinalReports}(h,t)\right|=1
+\mathrm{Completed}(h,t)
+\iff \left|\mathrm{FinalReports}(h,t)\right|=1
 ```
 
 **[EVAL-R-4-3]** 并且对任意 t，始终满足下式。
 
 ```math
-\left|\operatorname{FinalReports}(h,t)\right|\leq 1
+\left|\mathrm{FinalReports}(h,t)\right|\leq 1
 ```
 
 **[EVAL-R-4-4]** 式中按请求身份统计截至 t（含该位置）已提交过的最终报告，撤回不减少该数量。并发产生的候选判断可以不同，只有一个能成为最终报告。取消或失败先提交时，迟到判断不能发布。完成先提交时，迟到的取消不能删除原报告。两种顺序均不得留下部分提交。
@@ -182,9 +182,9 @@ q = (x, b, k, j, u)
 **[EVAL-R-5-8]** 例如，对于每个样本只产生一次判断的二元准则，N 为预先纳入的适用样本数，m 为已取得有效测量的样本数，p 为达标数。下列三项回答不同的问题。
 
 ```math
-\operatorname{coverage}=m/N,\quad
-\operatorname{passAmongMeasured}=p/m,\quad
-\operatorname{confirmedShare}=p/N
+\mathrm{coverage}=m/N,\quad
+\mathrm{passAmongMeasured}=p/m,\quad
+\mathrm{confirmedShare}=p/N
 ```
 
 **[EVAL-R-5-9]** 分母为零时，对应值未定义，不能报告为零或满分。只报告已测样本的达标率会隐藏缺失情况。比较两个配置时还须披露实际配对范围，不能把缺失的对照当作获胜证据。

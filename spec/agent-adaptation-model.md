@@ -58,11 +58,11 @@
 
 ```math
 p = (s, g, c_0, c_1, h), \qquad
-\operatorname{eligible}(p,w,a,t) \iff
+\mathrm{eligible}(p,w,a,t) \iff
 \begin{aligned}[t]
  & B(s)=(g,c_0) \\
- & {}\land \operatorname{valid}(p,w,t) \\
- & {}\land \operatorname{authorized}(p,w,a,t)
+ & {}\land \mathrm{valid}(p,w,t) \\
+ & {}\land \mathrm{authorized}(p,w,a,t)
 \end{aligned}
 ```
 
@@ -75,9 +75,9 @@ p = (s, g, c_0, c_1, h), \qquad
 
 ```math
 \begin{aligned}
-\operatorname{valid}(p,w,t)
-&\Longrightarrow \bigwedge_{d\in D(p,w)}\operatorname{ValidDependency}(d,t) \\
-&\land\bigwedge_{R\in Q(w)}\operatorname{Usable}(R,u(p),t)
+\mathrm{valid}(p,w,t)
+&\Longrightarrow \bigwedge_{d\in D(p,w)}\mathrm{ValidDependency}(d,t) \\
+&\land\bigwedge_{R\in Q(w)}\mathrm{Usable}(R,u(p),t)
 \end{aligned}
 ```
 
@@ -162,8 +162,8 @@ B'(s)=(g+1,c_1)
 **[ADAPT-R-5.1-2]** 设 x 为创建 Run 时的主体、任务类型与环境，S(x,t) 为依据当时有效的归属规则确定的全部适用作用域，B(s,t) 为作用域 s 在 t 的有效绑定。令 Resolve 为第 2 节中预先声明的选择或组合规则。默认生效边界下，Run R 在创建提交点 t₀ 必须满足
 
 ```math
-\operatorname{Binding}(R,0)
-=\operatorname{Resolve}\bigl(x,\{(s,B(s,t_0))\mid s\in S(x,t_0)\}\bigr)
+\mathrm{Binding}(R,0)
+=\mathrm{Resolve}\bigl(x,\{(s,B(s,t_0))\mid s\in S(x,t_0)\}\bigr)
 ```
 
 **[ADAPT-R-5.1-3]** 归属规则及其版本、实际使用的来源绑定和完整配置必须对应同一有效选择。若解析无唯一结果，不得凭过期默认值提交初态。先读取的依赖在创建前发生变化时，必须重新核对。不得拼接从未共同生效的模型、模板、工具与策略。预先声明且通过核验的组合可以作为完整配置。
@@ -174,7 +174,7 @@ B'(s)=(g+1,c_1)
 
 ```math
 0=r_0 < r_1 < \cdots < r_n, \qquad
-\operatorname{effective}(r)=b_{\max\{i\,\mid\,r_i\le r\}}
+\mathrm{effective}(r)=b_{\max\{i\,\mid\,r_i\le r\}}
 ```
 
 **[ADAPT-R-5.1-6]** 暂停、恢复、断线重连都沿用原 Run。仅有激活通知不得唤醒、重试或结束任务。权限撤销必须及时生效，即使 Run 仍使用旧配置。

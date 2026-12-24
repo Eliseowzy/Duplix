@@ -146,10 +146,10 @@ step(state, event) → (next_state, effects)
 \begin{aligned}
 (s_{r+1}, f)&=\delta_v(s_r,e) \\
 T&=(i,e,s_{r+1},f,d,D) \\
-\operatorname{CanCommit}(T,t)
-&\iff \operatorname{OwnerValid}(T,t)
-\land \operatorname{CurrentRevision}(t)=r \\
-&\quad \land \operatorname{InputEligible}(i,e,t)
+\mathrm{CanCommit}(T,t)
+&\iff \mathrm{OwnerValid}(T,t)
+\land \mathrm{CurrentRevision}(t)=r \\
+&\quad \land \mathrm{InputEligible}(i,e,t)
 \land \bigwedge_{p\in D}p(t)
 \end{aligned}
 ```
