@@ -4,6 +4,56 @@ import collections
 import json
 from pathlib import Path
 import re
+import struct
+import zlib
+
+
+def preview_alpha(file):
+    """The SDK renders intensity in alpha. A solid RGB plane alone proves nothing."""
+    width, height = 576, 288
+    raw = file.read_bytes()
+    if (not raw.startswith(b"\x89PNG\r\n\x1a\n") or raw[12:16] != b"IHDR"
+            or raw[16:29] != struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)):
+        raise SystemExit(f"Invalid preview {file.name}")
+    offset, compressed = 8, bytearray()
+    while offset < len(raw):
+        size = int.from_bytes(raw[offset:offset + 4], "big")
+        end = offset + 8 + size
+        chunk = raw[offset + 4:end]
+        if end + 4 > len(raw) or zlib.crc32(chunk) != int.from_bytes(raw[end:end + 4], "big"):
+            raise SystemExit(f"Invalid PNG checksum {file.name}")
+        if chunk[:4] == b"IDAT":
+            compressed.extend(chunk[4:])
+        offset = end + 4
+    stride = 1 + width * 4
+    decoder = zlib.decompressobj()
+    data = decoder.decompress(compressed, stride * height + 1)
+    if not decoder.eof or len(data) != stride * height or chunk[:4] != b"IEND":
+        raise SystemExit(f"Invalid PNG data {file.name}")
+    mask = bytearray()
+    prior = bytearray(width)
+    for start in range(0, len(data), stride):
+        mode = data[start]
+        if mode > 4:
+            raise SystemExit(f"Invalid PNG filter {file.name}")
+        row = bytearray(data[start + 4:start + stride:4])
+        for x, value in enumerate(row):
+            left = row[x - 1] if x else 0
+            up = prior[x]
+            corner = prior[x - 1] if x else 0
+            if mode == 4:
+                prediction = left + up - corner
+                delta = min((left, up, corner), key=lambda p: abs(prediction - p))
+            else:
+                delta = (0, left, up, (left + up) // 2)[mode]
+            row[x] = (value + delta) % 256
+        mask.extend(row)
+        prior = row
+    if min(mask) == max(mask):
+        raise SystemExit(f"Empty SDK screen {file.name}")
+    return bytes(mask)
+
+
 
 root = Path(__file__).resolve().parents[2]
 parser = argparse.ArgumentParser()
@@ -77,9 +127,17 @@ if args.evidence:
             if marker not in body:
                 raise SystemExit(f"Missing {name} result {marker}")
         checked.append(name)
-    for stage in ["idle", "detail", "list", "local", "prompt", "selection", "stopped"]:
-        if not (evidence / "preview" / f"{stage}.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n"):
-            raise SystemExit(f"Invalid preview {stage}")
+    stages = ["idle", "detail", "list", "local", "prompt", "selection", "stopped"]
+    if len({preview_alpha(evidence / "preview" / f"{stage}.png") for stage in stages}) != len(stages):
+        raise SystemExit("Repeated SDK screens")
+    for group, body in [("stop acceptance", log), ("full accepted", (evidence / "pressure.log").read_text())]:
+        rows = re.findall(rf"G2 {group} ms \(n=30\) P50/P95/max ([0-9.]+)/([0-9.]+)/([0-9.]+)", body)
+        if len(rows) != 1:
+            raise SystemExit(f"Missing G2 timing {group}")
+        median, p95, maximum = map(float, rows[0])
+        if not 0 <= median <= p95 <= maximum < 1000 or p95 >= 250:
+            raise SystemExit(f"Failed G2 stop threshold {group}")
+    checked.append("G2 stop latency")
     checked.append("preview")
     load = (evidence / "load.log").read_text()
     ratio = re.search(r"^peak ratio ([0-9.]+)$", load, re.M)

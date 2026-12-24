@@ -1,6 +1,6 @@
 # Mac 候选验收记录
 
-代码为 `89c43b847cbbcc3f3a29b15032bc93259b0cdf44`，基线为 `85a4653`。规范采用同一提交下的[路线图](refactoring-roadmap.md)及其引用的三份模型。规则、嵌入协议和 SQLite 用户版本均为 1。见[负载、阈值及产物](implementation.md)。
+代码为 `d2aa92fe0efe8f5ac05e33dab7d80cd9f24f79fe`，基线为 `85a4653`。规范采用同一提交下的[路线图](refactoring-roadmap.md)及其引用的三份模型。规则、嵌入协议和 SQLite 用户版本均为 1。另有[路线图逐节复查](roadmap-audit.md)。见[负载、阈值及产物](implementation.md)。
 
 **不放行生产切换。** “通过”限本行的合成输入与公开接口。“证据不足”表示该行至少一项条件尚未实证。“不适用”仅用于没有启用的扩展。任务质量不由架构测试推断。未发起实际付款、消息或付费模型调用。
 
@@ -8,15 +8,15 @@
 
 ## 如何复核
 
-在干净导出里执行 `./scripts/lint.sh`。单独复核配置竞争可执行 `cargo test --locked --test acceptance`。运行时崩溃与外部影响记录可用 `cargo test --locked -p duplix-runtime -- --nocapture --test-threads=1` 重采。测试名即日志定位键。X19 的组合补验只更新 `#[cfg(test)]` 内部用例，没有修改打包输入的执行逻辑。合成接收端以追加并同步文件模拟一次不可撤销的提交，本身不去重。
+在干净导出里执行 `./scripts/lint.sh`。单独复核配置竞争可执行 `cargo test --locked --test acceptance`。运行时崩溃与外部影响记录可用 `cargo test --locked -p duplix-runtime -- --nocapture --test-threads=1` 重采。测试名即日志定位键。运行完整 Rust 工作区以包含 X19 的关闭及等待队列补验。合成接收端以追加并同步文件模拟一次不可撤销的提交，本身不去重。
 
 | 证据 | 源码与初态 |
 | --- | --- |
 | R | [重放](../crates/duplix-core/tests/replay.rs)、[输入](../crates/duplix-core/tests/replay.json)、[人工预期](../crates/duplix-core/tests/expected.json)。任务 t，执行 r，绑定 v1，1000 ms，三步。另见 [离线依赖检查](../scripts/replay.py) |
 | S | [执行与持久化](../crates/duplix-runtime/tests/execution.rs)。默认 500 ms、五步。故障路径按确认、领取第 4 修订、消费、接收、回执顺序暂停 |
 | G | [评估、激活及恢复](../crates/duplix-runtime/tests/governance.rs)、[两连接补验](../crates/duplix-runtime/tests/acceptance.rs)。隔离 SQLite 和合成授权主体，审批与接收方同意分开 |
-| H | [宿主](../Tests/DuplixTests/AssistantTests.swift)、[只读查询](../Tests/DuplixTests/ReviewBoardTests.swift)、[控件](../Tests/DuplixTests/ArchitectureLintTests.swift)。注入会话、观察、模拟输入和临时凭据 |
-| F | [句柄](../crates/duplix-ffi/src/handles.rs)、[媒体与停止](../Tests/Load/Stop.swift)、[接口借用](../Tests/Load/Bridge.swift)。128 个活动句柄，每个最多 16 个普通等待者，停止和清理可独立入队 |
+| H | [配置、重试与派发](../Tests/DuplixTests/AdoptionTests.swift)、[宿主](../Tests/DuplixTests/AssistantTests.swift)、[只读查询](../Tests/DuplixTests/ReviewBoardTests.swift)、[控件](../Tests/DuplixTests/ArchitectureLintTests.swift)。注入会话、观察、模拟输入和临时凭据 |
+| F | [句柄](../crates/duplix-ffi/src/handles.rs)、[媒体与停止](../Tests/Load/Stop.swift)、[接口借用](../Tests/Load/Bridge.swift)。128 个活动句柄。普通、回执与停止[三个队列](../crates/duplix-runtime/src/queue.rs)各容纳 16 项，停止优先 |
 | P | [独立进程](../Tests/G2/paired.mjs)、[故障探针](../Tests/G2/RecoveryProbe.swift)、[内存重启](../Tests/Acceptance/memory.mjs)、[降级检查](../Tests/Acceptance/handoff.py)、[独立 HTTP 接收方](../Tests/Acceptance/retry.mjs)。临时目录、不同进程、模拟旧程序和 AX 目标 |
 | D | [回环](../Tests/G2/loopback.mjs)、[满订阅复测](../Tests/Load/pressure.mjs)、[原生双端预览](../Tests/G2/demo.mjs)。随机端口，合成会话，逐次校验会话、任务、执行、游标和命令。停止按执行身份校验，允许游标落后 |
 
@@ -81,7 +81,7 @@
 | ADAPT-009 | 不适用 | 无自动变更、分批激活或已有 Run 热切换 |
 | ADAPT-010 | 通过 | G 程序中断后原激活、当前代次、实际采用可分别查询，缺失记录拒绝恢复 |
 | ADAPT-011 | 通过 | G 并发撤回评估、撤销批准与激活冲突，旧写者提交失败 |
-| ADAPT-012 | 通过 | G create_bound 将修订 0 和采用放在同一写事务。缺少采用记录后既不能继续派发，也不能恢复 |
+| ADAPT-012 | 通过 | G create_bound 将修订 0 和采用放在同一写事务。缺少采用记录后既不能继续派发，也不能恢复。H 通过受保护的桌面创建入口复核新旧代次和撤销 |
 | ADAPT-013 | 通过 | H failedKeychainCandidateSurvivesCleanupInterruptionWithoutReuse 在凭据替身写入后模拟失败，原引用不变，清理可再次尝试 |
 
 ## 原场景与补充检查
@@ -151,11 +151,11 @@
 | X02 | 通过 | H 分段测试在 Return 前接管，释放按键且 Return 零次。将已确认、无回执、未开始分开，S 部分影响未决时不再派发。真实 Quartz 不伪造成功回执 |
 | X03 | 通过 | S 领取后阻断，重复阻断不增加代次，解除单项仍受另一项限制。先派发后取消，迟到结算不改终态。H 语音后旧批次零写入，延迟解释和重复结束均未重发 |
 | X04 | 通过 | G concurrent_withdrawal_fences_prepared_activation、activation_then_withdrawal_keeps_history_but_disables_new_use 及两连接测试。先撤回代次 0，先激活保留历史，后续解析受限 |
-| X05 | 通过 | G 旧选择在另一进程激活后再创建失败，重新读取后采用新版。回退代次 3，首个采用仍为 1 |
+| X05 | 通过 | G 旧选择在另一进程激活后再创建失败，重新读取后采用新版。回退代次 3，首个采用仍为 1。H 过期设置页禁止覆盖，预览、批准、撤回、回退对已有查询和新查询的影响分别核验。G 另验第 27–29 代完整合成轨迹 |
 | X06 | 通过 | H reusedControlThreeRequiresNewTableObservationAndReview 同帧同号换表、PID 复用和旧批准均零次，全部重新核对后成功一次。changedReviewTargetCannotConsumeApproval 走 Operator |
 | X07 | 通过 | H Qwen、DeepSeek 两种合成会话断线，旧会话关闭，更换调用 ID 重提同一输入，两组工具各一次。缺上下文时停止 |
 | X08 | 通过 | P 独立进程持锁期间其他申请失败，释放后旧请求被拒。H escapeTargetsDesktopWhileAnotherCardIsWaiting 双 Esc 后桌面零次操作，另一卡片查询正常完成 |
-| X09 | 通过 | H 版本引用和凭据替身隔离，配置事务冲突后原引用不变，清理中断后重新打开。撤销引用后拒绝再次使用。未修改真实钥匙串 |
+| X09 | 通过 | H 版本引用和凭据替身隔离，配置事务冲突后原引用不变，清理中断后重新打开。撤销引用后拒绝再次使用。原端点与模型只登记引用。首次导入标记和时限同事务落盘，重复激活只有一个代次，换来源被拒。未修改真实钥匙串 |
 | X10 | 通过 | S 纯内存接收后中断 78，无数据库，旧命令无法推进，外部一行。P 旧会话拒绝，新任务允许。仅日志不能续跑，完整模式保留阻断 |
 | X11 | 通过 | H abandoningOneRecordingDoesNotAuthorizeALateMicrophoneCallback 放弃后旧回调不解除新阻断，再放弃后正向动作一次。recordingAndInterpretationKeepTheOldBatchStopped 切换查询卡片后分别测空录音、超时、任务终止、上传挂起和解释，原写入均为零，合法补充得到新答复 |
 | X12 | 通过 | P 独立回环 HTTP 服务实收请求数。503 后获准重试为 2，预算不足、退避取消和 850 ms 迟到响应各为 1，503 再 429 用尽为 2。仅第一组完成，五组模拟工具写入均为零。未知费用不作估算 |
@@ -166,4 +166,4 @@
 | X17 | 通过 | P 不同目录旧程序替身改写旧设置及凭据，旧程序存在时禁止派发，退出后重新取得锁。H 原配置未被旧副本修改。交还检查仅在开放前且证据齐全时通过。未真的运行旧程序操作桌面 |
 | X18 | 通过 | P 历史、日志、恢复目录分别移入删除状态后退出 73，重启不可见且清理不复活。先删历史时仍能查询日志，再删日志时仍能接续独立恢复记录。G 删除评估依据后失效，另一个任务仍可创建 |
 | X19 | 通过 | F 在确认阶段填满 16 个等待者，同时持有 36 万字节请求、图像结果和另一执行的在途工具。工具取消至清理小于 50 ms，关闭后未复用旧句柄，旧回执被拒。共享请求与图像各只释放一次，新实例能受理。迟到外部证据另由 S 按原尝试核实 |
-| X20 | 通过 | S second_authorized_client_must_reconcile_before_new_run 两个独立连接同一主体，原命令和 Task 找到同一未决尝试，过期、越权、已发送均拒绝。外部证实未开始才可新建，原命令仍查旧记录，旧许可不可用。两组接收端最终各一行。只声明 Runtime 接口，未开放远程重试 |
+| X20 | 通过 | S second_authorized_client_must_reconcile_before_new_run 两个独立连接同一主体，原命令和 Task 找到同一未决尝试，过期、越权、已发送均拒绝。外部证实未开始才可新建，原命令仍查旧记录，旧许可不可用。两组接收端最终各一行。H 桌面重试在独占前后核实原记录，删除后和不确定影响拒绝。签名包只读查询拒绝错误命令。未开放远程重试 |
