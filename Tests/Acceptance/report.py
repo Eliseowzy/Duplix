@@ -36,6 +36,7 @@ for marker in ["ALL LINT AND CONTRACT CHECKS PASSED.", "Replay UTC", "Replay Asi
                "retryRequiresAnUnexpiredOriginalCommandAndSafeReceipt() passed",
                "staleSettingsEditorCannotRebaseOntoAnotherApproval() passed",
                "asyncCommitChecksInputBeforeAndAfterDispatch() passed",
+               "priority_fifo_timeout_and_close_wake",
                "checklistApprovalAffectsOnlyNewReviewRuns() passed",
                "guardedDesktopAdoptionSurvivesRollbackWithoutReusingOldGeneration() passed", "recordingAndInterpretationKeepTheOldBatchStopped() passed"]:
     if marker not in log:
@@ -50,7 +51,7 @@ for part in groups[1:]:
 swift = sum(map(int, re.findall(r"Test run with (\d+) tests in \d+ suites passed", log)))
 node = sum(map(int, re.findall(r"^ℹ pass (\d+)", log, re.M)))
 candidate = re.search(r"代码为 `([a-f0-9]{40})`", doc)[1]
-if (rust, swift, node) != (63, 141, 9) or log.count("ALL LINT AND CONTRACT CHECKS PASSED.") != 1:
+if (rust, swift, node) != (64, 141, 9) or log.count("ALL LINT AND CONTRACT CHECKS PASSED.") != 1:
     raise SystemExit(f"Incomplete or unexpected frozen suite results {rust}, {swift}, {node}")
 checked = []
 if args.evidence:

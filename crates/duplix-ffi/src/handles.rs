@@ -1,7 +1,10 @@
 //! Native requests borrow bytes synchronously. Closing waits for any active
 //! operation, then poisons old references without reusing their generation.
 use duplix_protocol::{HostCommand, Request, VERSION};
-use duplix_runtime::host::Host;
+use duplix_runtime::{
+    host::Host,
+    queue::{Inbox, Lane},
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     hash::{BuildHasher, RandomState},
@@ -10,10 +13,25 @@ use std::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
+use std::{
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
 
 const MAX_WAITERS: usize = 16;
 const MAX_HOSTS: usize = 128;
+type Response = Result<Vec<u8>, &'static str>;
+struct Job {
+    lane: Lane,
+    command: HostCommand,
+    expiry: Instant,
+    done: mpsc::SyncSender<Response>,
+}
 struct Slot {
+    inbox: Arc<Inbox<Job>>,
+    worker: Mutex<Option<thread::JoinHandle<()>>>,
+    receipts: AtomicUsize,
     task: String,
     host: Mutex<Option<Host>>,
     queued: AtomicUsize,
@@ -27,24 +45,115 @@ impl Drop for Count<'_> {
     }
 }
 impl Slot {
-    fn send(&self, handle: u64, command: HostCommand) -> Option<Vec<u8>> {
-        let urgent = matches!(&command, HostCommand::Revoke | HostCommand::Block { .. })
-            || matches!(&command,HostCommand::Fact{event,..} if event["kind"]=="cancel");
-        let cleanup = matches!(&command,HostCommand::Fact{event,..} if event["kind"]=="result" || event["kind"]=="cleaned");
-        let counter = if urgent { &self.stopping } else { &self.queued };
+    fn open(task: String, handle: u64, host: Host) -> Option<Arc<Self>> {
+        let inbox = Arc::new(Inbox::new(MAX_WAITERS));
+        let slot = Arc::new(Self {
+            inbox: inbox.clone(),
+            worker: Mutex::new(None),
+            task,
+            host: Mutex::new(Some(host)),
+            queued: AtomicUsize::new(0),
+            stopping: AtomicUsize::new(0),
+            receipts: AtomicUsize::new(0),
+            closing: AtomicBool::new(false),
+        });
+        let owner = Arc::downgrade(&slot);
+        let worker = thread::Builder::new()
+            .name("duplix-run".into())
+            .spawn(move || {
+                while let Ok(job) = inbox.take(None) {
+                    let Some(active) = owner.upgrade() else {
+                        break;
+                    };
+                    let reply = active.execute(handle, job.lane, job.expiry, job.command);
+                    let _ = job.done.send(reply);
+                }
+            })
+            .ok()?;
+        *slot.worker.lock().ok()? = Some(worker);
+        Some(slot)
+    }
+
+    fn execute(&self, handle: u64, lane: Lane, expiry: Instant, command: HostCommand) -> Response {
+        let mut slot = self.host.lock().map_err(|_| "unknown")?;
+        if self.closing.load(Ordering::Acquire) {
+            return Err("closed");
+        }
+        if lane == Lane::Work {
+            if Instant::now() >= expiry {
+                return Err("expired");
+            }
+            if self.stopping.load(Ordering::Acquire) != 0 {
+                return Err("blocked");
+            }
+        }
+        let reply = slot
+            .as_mut()
+            .ok_or("closed")?
+            .command(handle, command)
+            .map_err(|e| match e {
+                "revoked" | "feedback disabled" | "configuration invalidated" => "denied",
+                "storage failure" | "encoding" => "unknown",
+                "commit conflict" | "stale revision" | "binding changed" => "conflict",
+                _ => "rejected",
+            })?;
+        serde_json::to_vec(&reply).map_err(|_| "unknown")
+    }
+
+    fn send(&self, command: HostCommand) -> Response {
+        let (lane, counter) = match &command {
+            HostCommand::Revoke | HostCommand::Block { .. } => (Lane::Stop, &self.stopping),
+            HostCommand::Fact { event, .. } if event["kind"] == "cancel" => {
+                (Lane::Stop, &self.stopping)
+            }
+            HostCommand::Fact { event, .. }
+                if event["kind"] == "result" || event["kind"] == "cleaned" =>
+            {
+                (Lane::Receipt, &self.receipts)
+            }
+            _ => (Lane::Work, &self.queued),
+        };
         let pending = counter.fetch_add(1, Ordering::AcqRel);
         let _count = Count(counter);
-        if self.closing.load(Ordering::Acquire) || (!urgent && !cleanup && pending >= MAX_WAITERS) {
-            return None;
+        if self.closing.load(Ordering::Acquire) {
+            return Err("closed");
         }
-        let mut slot = self.host.lock().ok()?;
-        if self.closing.load(Ordering::Acquire)
-            || (!urgent && !cleanup && self.stopping.load(Ordering::Acquire) != 0)
-        {
-            return None;
+        if pending >= MAX_WAITERS {
+            return Err("full");
         }
-        let reply = slot.as_mut()?.command(handle, command).ok()?;
-        serde_json::to_vec(&reply).ok()
+        let (done, wait) = mpsc::sync_channel(1);
+        let timeout = Duration::from_secs(5);
+        self.inbox
+            .push(
+                lane,
+                Job {
+                    lane,
+                    command,
+                    expiry: Instant::now() + timeout,
+                    done,
+                },
+            )
+            .map_err(|error| match error {
+                duplix_runtime::queue::Error::Full => "full",
+                _ => "closed",
+            })?;
+        // A lost reply never conveys dispatch authority. Reconcile by the
+        // original identity instead of resending a potentially committed fact.
+        wait.recv_timeout(timeout).map_err(|_| "unknown")?
+    }
+    fn close(&self) -> Option<()> {
+        self.closing.store(true, Ordering::Release);
+        self.inbox.close();
+        if let Some(worker) = self.worker.lock().ok()?.take() {
+            worker.join().ok()?;
+        }
+        self.host.lock().ok()?.take()?;
+        Some(())
+    }
+}
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.inbox.close();
     }
 }
 static HOSTS: LazyLock<Mutex<BTreeMap<u64, Arc<Slot>>>> = LazyLock::new(Default::default);
@@ -71,16 +180,8 @@ fn register(
             .ok()?;
         let reply = host.open_reply(handle, restored).ok()?;
         let bytes = serde_json::to_vec(&reply).ok()?;
-        HOSTS.lock().ok()?.insert(
-            handle,
-            Arc::new(Slot {
-                task: task.clone(),
-                host: Mutex::new(Some(host)),
-                queued: AtomicUsize::new(0),
-                stopping: AtomicUsize::new(0),
-                closing: AtomicBool::new(false),
-            }),
-        );
+        let slot = Slot::open(task.clone(), handle, host)?;
+        HOSTS.lock().ok()?.insert(handle, slot);
         Some(bytes)
     })();
     if result.is_none() {
@@ -183,20 +284,41 @@ pub fn request(input: Request) -> Option<Vec<u8>> {
             serde_json::to_vec(&view).ok()
         }
         Request::Host {
-            version: VERSION,
+            version,
             handle,
             command,
+            request_id,
         } => {
-            let slot = HOSTS.lock().ok()?.get(&handle)?.clone();
-            slot.send(handle, command)
+            let result = if version == VERSION {
+                let slot = HOSTS.lock().ok()?.get(&handle).cloned();
+                slot.ok_or("stale_handle")
+                    .and_then(|slot| slot.send(command))
+            } else {
+                Err("version")
+            };
+            match result {
+                Ok(bytes) => Some(bytes),
+                Err(error) => {
+                    let id = request_id.filter(|id| !id.is_empty() && id.len() <= 128)?;
+                    let next = match error {
+                        "full" => "retry_same_id",
+                        "unknown" => "reconcile",
+                        "conflict" => "refresh",
+                        _ => "stop",
+                    };
+                    serde_json::to_vec(
+                        &serde_json::json!({"request_id":id,"error":error,"next":next}),
+                    )
+                    .ok()
+                }
+            }
         }
         Request::Close {
             version: VERSION,
             handle,
         } => {
             let slot = HOSTS.lock().ok()?.remove(&handle)?;
-            slot.closing.store(true, Ordering::Release);
-            slot.host.lock().ok()?.take()?;
+            slot.close()?;
             TASKS.lock().ok()?.remove(&slot.task);
             Some(b"{}".to_vec())
         }
@@ -224,7 +346,13 @@ mod tests {
             stale.push(view);
         }
         for v in stale {
-            assert!(send(v).is_none())
+            assert!(send(v.clone()).is_none());
+            let mut diagnostic = v;
+            diagnostic["request_id"] = json!("check");
+            assert_eq!(
+                send(diagnostic).unwrap(),
+                json!({"request_id":"check","error":"stale_handle","next":"stop"})
+            );
         }
     }
 
@@ -305,6 +433,12 @@ mod tests {
             thread::yield_now()
         }
         assert!(send(view.clone()).is_none());
+        let mut diagnostic = view.clone();
+        diagnostic["request_id"] = json!("retry");
+        assert_eq!(
+            send(diagnostic).unwrap(),
+            json!({"request_id":"retry","error":"full","next":"retry_same_id"})
+        );
         drop(shared);
         assert_eq!(releases.load(Ordering::Acquire), 0);
         let media_releases = Arc::new(AtomicUsize::new(0));

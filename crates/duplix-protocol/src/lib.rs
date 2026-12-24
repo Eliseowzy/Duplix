@@ -57,6 +57,7 @@ pub enum Request {
         task: String,
     },
     Host {
+        request_id: Option<String>,
         version: u32,
         handle: u64,
         command: HostCommand,

@@ -12,6 +12,9 @@ enum Failure: Error {
 
     static func userMessage(_ error: Error) -> String {
         switch error {
+        case EmbeddedRun.Invalid.host(_, _, "reconcile"): "无法核实提交结果，请先核对原任务记录。"
+        case EmbeddedRun.Invalid.host(_, "full", _): "运行队列已满，本次请求未受理。"
+        case EmbeddedRun.Invalid.host(_, "denied", _): "执行授权已变更，请重新核对。"
         case Failure.permissions: "需要辅助功能与屏幕录制权限，请在系统设置中授权。"
         case Failure.limit: "已到单次任务时长上限，已停止。"
         case Failure.key: "请先在模型设置中填写 API Key"

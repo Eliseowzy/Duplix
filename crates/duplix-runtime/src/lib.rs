@@ -7,4 +7,5 @@ pub use duplix_shell::{action, agent, review};
 pub mod adaptation;
 pub mod evaluation;
 pub mod host;
+pub mod queue;
 pub mod storage;

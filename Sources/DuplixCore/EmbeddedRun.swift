@@ -3,7 +3,13 @@ import Foundation
 /// The native adapter owns one generation. Effects are consumed synchronously
 /// in commit order. A repeated command never returns a second start signal.
 @MainActor public final class EmbeddedRun {
-    public enum Invalid: Error { case rejected }
+    public enum Invalid: Error {
+        case rejected
+        case host(request: String, reason: String, next: String)
+    }
+    private struct Refusal: Decodable {
+        let requestId, error, next: String
+    }
 
     public struct Completion: Decodable {
         public let kind: String
@@ -68,6 +74,9 @@ import Foundation
     private static func decode(_ data: Data) throws -> Reply {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
+        if let refusal = try? decoder.decode(Refusal.self, from: data) {
+            throw Invalid.host(request: refusal.requestId, reason: refusal.error, next: refusal.next)
+        }
         return try decoder.decode(Reply.self, from: data)
     }
 
@@ -154,9 +163,14 @@ import Foundation
     private var blocked = false
     private var dispatching = false
 
+    private func envelope(_ object: Object) -> Object {
+        ["op": "host", "version": 1, "handle": handle,
+         "request_id": object["id"] as? String ?? UUID().uuidString, "command": object]
+    }
+
     private func command(_ object: Object) throws {
         guard !writing, !blocked else { throw Invalid.rejected }
-        snapshot = try Self.send(["op": "host", "version": 1, "handle": handle, "command": object])
+        snapshot = try Self.send(envelope(object))
     }
 
     // During a commit the desktop input gate has already closed synchronously.
@@ -168,11 +182,13 @@ import Foundation
     }
 
     private func commit(_ object: Object) async throws -> [Work] {
-        guard !writing, !blocked else { throw Invalid.rejected }
+        let kind = (object["event"] as? Object)?["kind"] as? String
+        let cleanup = kind == "cancel" || kind == "cleaned"
+        guard !writing, !blocked || cleanup else { throw Invalid.rejected }
         writing = true
         defer { writing = false }
         func send(_ body: Object) async throws -> Reply {
-            try await Self.background(["op": "host", "version": 1, "handle": handle, "command": body])
+            try await Self.background(envelope(body))
         }
         do {
             snapshot = try await send(object)
@@ -180,10 +196,11 @@ import Foundation
             while !pendingControls.isEmpty {
                 snapshot = try await send(pendingControls.removeFirst())
             }
-            guard !blocked else { throw Invalid.rejected }
+            guard !blocked || cleanup else { throw Invalid.rejected }
             return effects
         } catch {
-            if !pendingControls.isEmpty { blocked = true }
+            if case Invalid.host(_, _, "reconcile") = error { blocked = true }
+            if !pendingControls.isEmpty { blocked = true; pendingControls.removeAll() }
             throw error
         }
     }
