@@ -101,6 +101,7 @@ fn permit_start_and_partial_receipt() {
     let mut cmd = command(
         4,
         Event::Result {
+            superseded: false,
             status: Receipt::Reviewed,
             message: "interrupted".into(),
             impact: Some(impact.clone()),
@@ -358,6 +359,7 @@ fn time_is_monotone_and_question_waits_are_free() {
     let mut end = command(
         4,
         Event::Result {
+            superseded: false,
             status: Receipt::Reviewed,
             message: "ok".into(),
             impact: None,
@@ -627,6 +629,7 @@ fn process_checkpoints_and_external_receipts() {
             let mut c = command(
                 revision,
                 Event::Result {
+                    superseded: false,
                     status: Receipt::Reviewed,
                     message: "externally confirmed".into(),
                     impact: Some(Impact {
@@ -860,6 +863,7 @@ fn continuity_worker() {
         let mut receipt = command(
             7,
             Event::Result {
+                superseded: false,
                 status: Receipt::Reviewed,
                 message: "confirmed".into(),
                 impact: Some(Impact {
@@ -969,6 +973,7 @@ fn clock_discontinuities_and_duplicate_time_across_wait_states() {
                 command(
                     2,
                     Event::Result {
+                        superseded: false,
                         status: Receipt::Performed,
                         message: "reply".into(),
                         impact: None,

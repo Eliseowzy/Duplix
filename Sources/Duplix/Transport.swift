@@ -185,10 +185,14 @@ enum ModelDiscovery {
     func send(_ events: [Object]) async throws
     func next() async throws -> [Event]
     func setup(_ prompt: String, tools: [Object]) async throws
+    func interruptTurn()
     func close()
 }
 
 extension Conversation {
+    // Streaming sessions must drain a response to keep tool call IDs paired.
+    func interruptTurn() {}
+
     /// Bounds any blocking transport wait so stalled connections cannot hang forever.
     func awaiting<T>(_ limit: Duration, onTimeout: Failure, _ body: @MainActor () async throws -> T) async throws -> T {
         var timedOut = false
@@ -298,6 +302,13 @@ final class HTTPConversation: Conversation {
     private var history: [Object] = []
     private var validator = EventValidator()
     private var closed = false
+    private var pendingTurn: Task<(Data, URLResponse), Error>?
+
+    func interruptTurn() {
+        // No response has entered the local history yet. Keep the session and
+        // all earlier receipts, and let the operator request a fresh turn.
+        pendingTurn?.cancel()
+    }
 
     init(profile: Profile, key: String, configuration: URLSessionConfiguration? = nil) throws {
         guard let url = profile.endpoint, !profile.service.isRealtime,
@@ -344,7 +355,16 @@ final class HTTPConversation: Conversation {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = payload
 
-        let (data, response) = try await session.data(for: request)
+        let read = Task { [session] in try await session.data(for: request) }
+        pendingTurn = read
+        defer { pendingTurn = nil }
+        let result = await withTaskCancellationHandler {
+            await read.result
+        } onCancel: { read.cancel() }
+        try Task.checkCancellation()
+        guard !closed else { throw Failure.interrupted }
+        if read.isCancelled { return [.end] }
+        let (data, response) = try result.get()
         guard let http = response as? HTTPURLResponse else { throw Failure.connection }
         let object = (try? JSONSerialization.jsonObject(with: data)) as? Object
 

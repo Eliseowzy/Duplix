@@ -21,7 +21,9 @@ extension Operator {
     calling finish_task.
     Always end with finish_task, also for plain conversation. Text you send without a tool call is shown to the user \
     as narration while the task continues.
-    The user may speak to you while you work. Treat what they say as an update to the task.
+    The user may type or speak while you work. Follow the latest update to the same task. After manual control, \
+    use the newest screen and tool receipts to identify what remains. Never repeat a completed step. If a previous \
+    change is uncertain, verify it or ask the user before acting.
     Do not ask for permission for ordinary browsing, opening tabs, changing windows, searching, drafting or editing text.
     Before sending messages or email, posting, placing orders or paying, deleting data, signing in, accepting terms, \
     or downloading or installing software, call ask_user and wait for approval. End the batch with ask_user. \

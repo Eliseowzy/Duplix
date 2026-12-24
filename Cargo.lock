@@ -25,6 +25,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "duplix-conformance"
+version = "0.4.0"
+dependencies = [
+ "duplix-core",
+ "duplix-shell",
+ "duplix-types",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "duplix-core"
 version = "0.4.0"
 dependencies = [

@@ -4,6 +4,7 @@ import DuplixCore
 struct ModelPicker: View {
     let profile: Profile
     let draft: String
+    let close: () -> Void
     let finish: (CompatibleModel?) -> Void
     @State private var query = ""
     @State private var models = [CompatibleModel]()
@@ -20,16 +21,18 @@ struct ModelPicker: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Button { finish(nil) } label: { Label("返回", systemImage: "chevron.left") }
-                    .buttonStyle(.plain)
-                Spacer()
-                Text("发现模型").font(.headline)
+                Button { finish(nil) } label: { SettingsIcon(symbol: "chevron.left") }
+                    .buttonStyle(.plain).accessibilityLabel("返回")
+                Text("发现模型").font(.system(size: 18, weight: .semibold))
                 Spacer()
                 Button { refresh += 1 } label: { Label("刷新", systemImage: "arrow.clockwise") }
                     .buttonStyle(.plain).disabled(loading)
+                Button(action: close) { SettingsIcon(symbol: "xmark") }
+                    .buttonStyle(.plain).accessibilityLabel("关闭设置")
             }
-            Text(verbatim: profile.modelsEndpoint?.absoluteString ?? "")
-                .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            if let endpoint = profile.modelsEndpoint {
+                EndpointLabel(address: endpoint.absoluteString).foregroundStyle(.secondary)
+            }
             if loading {
                 ProgressView("正在获取模型…").controlSize(.small)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)

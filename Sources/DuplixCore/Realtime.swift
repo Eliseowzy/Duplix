@@ -234,9 +234,9 @@ public struct Wire {
         encode(text: text, audio: audio, frame: jpeg, replies: nil)
     }
 
-    public func results(_ calls: [(Call, String)], frame jpeg: Data? = nil, audio: Data? = nil) -> [Object] {
+    public func results(_ calls: [(Call, String)], frame jpeg: Data? = nil, audio: Data? = nil, text: String? = nil) -> [Object] {
         let replies: [Object] = calls.map { ["id": $0.0.id, "name": $0.0.name, "result": $0.1] }
-        return encode(text: nil, audio: audio, frame: jpeg, replies: replies)
+        return encode(text: text, audio: audio, frame: jpeg, replies: replies)
     }
 
     public func decode(_ packet: Object) -> [Event] {

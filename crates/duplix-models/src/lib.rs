@@ -295,6 +295,10 @@ impl Service {
             }
         }
         if http && !calls.is_empty() {
+            // Keep steering in the user's role, separate from untrusted tool output.
+            if let Some(s) = text {
+                out.push(message(vec![json!({"type":"input_text","text":s})], true));
+            }
             return out;
         }
         if self == Self::OpenAi

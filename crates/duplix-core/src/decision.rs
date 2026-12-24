@@ -12,6 +12,10 @@ pub struct Call {
     pub arguments: Value,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Event {
@@ -46,6 +50,9 @@ pub enum Event {
         status: Receipt,
         message: String,
         impact: Option<Impact>,
+        /// The receipt still counts, but later calls (including finish) are stale.
+        #[serde(default, skip_serializing_if = "is_false")]
+        superseded: bool,
     },
     Observed {
         before: Observation,
@@ -495,6 +502,7 @@ impl State {
                     status,
                     message,
                     impact,
+                    superseded,
                 },
             ) => {
                 let performed = matches!(status, Receipt::Performed | Receipt::Reviewed);
@@ -513,6 +521,11 @@ impl State {
                 }
                 let action = self.serial.active.take().unwrap();
                 self.serial.policy.record(Some(&action), status.clone());
+                if superseded {
+                    self.serial.policy.skip =
+                        Some("Skipped after additional user input. Reconsider the batch.".into());
+                    self.serial.policy.inspection_only = false;
+                }
                 self.serial.reviewed = false;
                 if status == Receipt::Reviewed {
                     self.verification.push(self.turn)

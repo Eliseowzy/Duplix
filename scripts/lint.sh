@@ -3,8 +3,9 @@
 # Keep engineering rules in code (checked on every run) rather than docs or memory.
 #
 # Usage:
-#   ./scripts/lint.sh           # static policy checks + Rust checks + swift test (-warnings-as-errors) + probe compile checks
-#   ./scripts/lint.sh --static  # static policy checks only (fast, <1s)
+#   ./scripts/lint.sh            # static policy checks + Rust checks + swift test (-warnings-as-errors) + probe compile checks
+#   ./scripts/lint.sh --static   # static policy checks only (fast, <1s)
+#   ./scripts/lint.sh --protocol # protocol conformance suite (duplix-conformance)
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -97,6 +98,37 @@ else
   pass "one-decision-loop"
 fi
 
+step_leaks="$(grep -rnE '(^|[^A-Za-z0-9_.])step\(' crates/*/src Sources \
+  | grep -v "^crates/duplix-core/src/" \
+  | grep -v "^crates/duplix-shell/src/" \
+  | grep -v "^crates/duplix-conformance/" || true)"
+if [[ -n "$step_leaks" ]]; then
+  echo "$step_leaks" >&2
+  fail "protocol-single-step" "Only duplix-shell may call Core step (ARCH-004)."
+else
+  pass "protocol-single-step"
+fi
+
+spec_id_ok=1
+for entry in \
+  "spec/common.md:COMMON" \
+  "spec/agent-execution-model.md:EXEC" \
+  "spec/agent-evaluation-model.md:EVAL" \
+  "spec/agent-adaptation-model.md:ADAPT"; do
+  spec_file="${entry%%:*}"
+  spec_prefix="${entry##*:}"
+  spec_tags="$(grep -oE '\*\*\[[A-Z]+-R-[0-9.]+-[0-9]+\]\*\*' "$spec_file" || true)"
+  spec_bad_prefix="$(printf '%s\n' "$spec_tags" | grep -v "^\*\*\[${spec_prefix}-R-" || true)"
+  spec_dups="$(printf '%s\n' "$spec_tags" | sort | uniq -d || true)"
+  if [[ -z "$spec_tags" || -n "$spec_bad_prefix" || -n "$spec_dups" ]]; then
+    fail "spec-requirement-ids" "$spec_file requirement IDs must exist, use ${spec_prefix}-R- and be unique."
+    spec_id_ok=0
+  fi
+done
+if [[ "$spec_id_ok" -eq 1 ]]; then
+  pass "spec-requirement-ids"
+fi
+
 if [[ "$failures" -gt 0 ]]; then
   echo "Static lint failed with $failures violation(s)." >&2
   exit 1
@@ -104,6 +136,13 @@ fi
 
 if [[ "$mode" == "--static" ]]; then
   echo "Static lint passed."
+  exit 0
+fi
+
+if [[ "$mode" == "--protocol" ]]; then
+  export PATH="$PATH:$HOME/.cargo/bin"
+  cargo test --locked -p duplix-conformance
+  echo "Protocol conformance passed."
   exit 0
 fi
 

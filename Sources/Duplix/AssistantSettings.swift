@@ -42,6 +42,16 @@ extension Assistant {
 
     var draftKey: String { secret.trimmingCharacters(in: .whitespacesAndNewlines) }
 
+    // Only a manual service switch should substitute the preset model ID.
+    // Loading or rolling back a profile must keep its verified ID intact.
+    func selectService(_ service: Service) {
+        guard service != profile.service else { return }
+        var selected = profile
+        selected.service = service
+        selected.model = service.model
+        profile = selected
+    }
+
     func selectDiscoveredModel(_ item: CompatibleModel, from source: URL) {
         guard profile.modelsEndpoint == source else { return }
         // A key typed for this catalog can be used for the explicit selection.
@@ -79,13 +89,23 @@ extension Assistant {
 
     func checkedSettings(_ store: ConfigurationStore) throws -> ConfigurationStore.View {
         let current = try store.view()
-        guard current.generation == editingGeneration else { throw Failure.protocolError }
+        guard current.generation == editingGeneration else {
+            throw Failure.stalled("配置版本不一致，请重新打开模型设置后再试")
+        }
         return current
+    }
+
+    // Lease conflicts have safe, actionable messages. Keep storage and Keychain
+    // errors behind an operation-specific fallback.
+    func performSettingsChange(_ fallback: String, _ change: () throws -> Void) {
+        do { try change() }
+        catch Failure.stalled(let reason) { status = reason }
+        catch { status = fallback }
     }
 
     func save() {
         if let issue = configurationIssue { status = issue; return }
-        do {
+        performSettingsChange("未能核实密钥或激活配置，请检查钥匙串和配置版本") {
             let store = ConfigurationStore.local
             let lease = try DesktopLease()
             defer { withExtendedLifetime(lease) {} }
@@ -119,13 +139,11 @@ extension Assistant {
             secret = ""
             status = "已保存模型设置"
             config = false
-        } catch {
-            status = "未能核实密钥或激活配置，请检查钥匙串和配置版本"
         }
     }
 
     func rollback() {
-        do {
+        performSettingsChange("无法核实上一版配置或凭据，已保留当前配置") {
             let store = ConfigurationStore.local
             let lease = try DesktopLease()
             defer { withExtendedLifetime(lease) {} }
@@ -139,11 +157,11 @@ extension Assistant {
             secret = ""
             if !hasConsent { revokeConsent() }
             status = "已回退，下次任务将采用上一版配置"
-        } catch { status = "无法核实上一版配置或凭据，已保留当前配置" }
+        }
     }
 
     func forget() {
-        do {
+        performSettingsChange("无法清除，请检查钥匙串") {
             guard profile.credentialID != nil else { throw Failure.key }
             let lease = try DesktopLease()
             defer { withExtendedLifetime(lease) {} }
@@ -156,7 +174,6 @@ extension Assistant {
             secret = ""
             status = "已清除当前模型的密钥"
         }
-        catch { status = "无法清除，请检查钥匙串" }
     }
 
     static func explain(_ error: Error) -> String { Failure.userMessage(error) }

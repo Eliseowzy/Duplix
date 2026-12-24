@@ -1,0 +1,209 @@
+{
+  "spec": "spec/agent-execution-model.md",
+  "spec_version": "0.1",
+  "rules": 1,
+  "implementation": "duplix-core + duplix-shell 0.4.0",
+  "capabilities": {
+    "basic": "declared",
+    "external_effect_recovery": "partial",
+    "full_recovery": "partial",
+    "cross_node": "not_declared",
+    "parallel_tools": "declared",
+    "feedback_or_config": "isolated"
+  },
+  "capability_notes": {
+    "external_effect_recovery": "Opt-in action journal (SQLite); verifies attempts and 24h task/run link before retry.",
+    "full_recovery": "Opt-in full snapshot; macOS only resumes first-turn single text question.",
+    "cross_node": "Single-host embedded runtime only; no remote executor fencing.",
+    "parallel_tools": "Read-only Event::Reads batches execute concurrently and join deterministically.",
+    "feedback_or_config": "Offline evaluation and explicit activation only; online feedback disabled in production."
+  },
+  "dedupe": {
+    "command_id_scope": "Single Shell instance (in-memory or persisted Run snapshot)",
+    "action_journal_link_ttl": "24h from original Run creation"
+  },
+  "phase_map": {
+    "ready": "created",
+    "model": "running",
+    "preparing": "running",
+    "executing": "running",
+    "reading": "running",
+    "observing": "running",
+    "asking": "waiting_input",
+    "confirming": "waiting_approval",
+    "verifying": "reconciling",
+    "cleaning": "stopping",
+    "terminal": "completed|failed|cancelled"
+  },
+  "unmapped_spec_phases": {
+    "waiting_consent": "Model provider data-sharing consent is obtained by the Swift host before creating a Run.",
+    "paused": "Explicit Run pause/resume is not implemented in v1 rules."
+  },
+  "stricter_than_spec": [
+    "Any block, release, or revoke occurring between Shell::claim and Shell::dispatch invalidates that claim via the epoch fence; §4.3 only requires that no conflicting block is active at dispatch time."
+  ],
+  "invariants": {
+    "INV-001": {
+      "status": "checked",
+      "by": "crates/duplix-conformance/tests/explore.rs::bounded_state_space_exploration"
+    },
+    "INV-002": {
+      "status": "checked",
+      "by": "crates/duplix-conformance/src/monitor.rs"
+    },
+    "INV-003": {
+      "status": "checked",
+      "by": "crates/duplix-conformance/src/monitor.rs"
+    },
+    "INV-004": {
+      "status": "checked",
+      "by": "crates/duplix-conformance/src/monitor.rs"
+    },
+    "INV-005": {
+      "status": "exercised",
+      "by": "crates/duplix-runtime/tests/execution.rs::final_reservation_has_one_winner"
+    },
+    "INV-006": {
+      "status": "checked",
+      "by": "crates/duplix-conformance/tests/explore.rs::bounded_state_space_exploration"
+    },
+    "INV-007": {
+      "status": "checked",
+      "by": "crates/duplix-conformance/src/monitor.rs"
+    },
+    "INV-008": {
+      "status": "checked",
+      "by": "crates/duplix-conformance/src/monitor.rs"
+    },
+    "INV-009": {
+      "status": "checked",
+      "by": "crates/duplix-conformance/src/monitor.rs"
+    },
+    "INV-010": {
+      "status": "exercised",
+      "by": "crates/duplix-runtime/tests/execution.rs::process_restart_after_lost_receipt"
+    },
+    "INV-011": {
+      "status": "checked",
+      "by": "crates/duplix-conformance/src/monitor.rs"
+    },
+    "INV-012": {
+      "status": "exercised",
+      "by": "crates/duplix-runtime/tests/execution.rs::second_authorized_client_must_reconcile_before_new_run"
+    },
+    "INV-013": {
+      "status": "checked",
+      "by": "crates/duplix-conformance/src/monitor.rs"
+    },
+    "INV-014": {
+      "status": "not_applicable",
+      "reason": "Evaluation and adaptation models are deferred to a later phase; Core only records explicit Judgment inputs."
+    },
+    "INV-015": {
+      "status": "checked",
+      "by": "crates/duplix-conformance/tests/explore.rs::bounded_state_space_exploration"
+    },
+    "INV-016": {
+      "status": "checked",
+      "by": "crates/duplix-conformance/src/monitor.rs"
+    },
+    "INV-017": {
+      "status": "checked",
+      "by": "crates/duplix-conformance/src/monitor.rs"
+    },
+    "INV-018": {
+      "status": "checked",
+      "by": "crates/duplix-conformance/src/monitor.rs"
+    },
+    "INV-019": {
+      "status": "checked",
+      "by": "crates/duplix-conformance/src/monitor.rs"
+    },
+    "INV-020": {
+      "status": "exercised",
+      "by": "crates/duplix-runtime/tests/execution.rs::two_successive_restarts_and_memory_only_loss"
+    }
+  },
+  "scenarios": {
+    "EXEC-01": {
+      "status": "checked",
+      "by": "crates/duplix-conformance/tests/scenarios.rs::scenario_01_question_ends_batch"
+    },
+    "EXEC-02": {
+      "status": "evidence_insufficient",
+      "reason": "Live target resolution P -> Q occurs in the Swift macOS executor; Rust Core+Shell covers Recheck invalidation only."
+    },
+    "EXEC-03": {
+      "status": "checked",
+      "by": "crates/duplix-conformance/tests/scenarios.rs::scenario_03_cancel_ignores_late_model"
+    },
+    "EXEC-04": {
+      "status": "evidence_insufficient",
+      "reason": "Cross-process desktop resource exclusivity is exercised in Tests/G2/paired.mjs and Swift tests, outside duplix-conformance."
+    },
+    "EXEC-05": {
+      "status": "checked",
+      "by": "crates/duplix-conformance/tests/scenarios.rs::scenario_05_deterministic_pure_replay"
+    },
+    "EXEC-06": {
+      "status": "checked",
+      "by": "crates/duplix-conformance/tests/scenarios.rs::scenario_06_competing_answers_and_duplicate"
+    },
+    "EXEC-07": {
+      "status": "exercised",
+      "by": "crates/duplix-runtime/tests/execution.rs::two_successive_restarts_and_memory_only_loss"
+    },
+    "EXEC-08": {
+      "status": "exercised",
+      "by": "crates/duplix-runtime/tests/execution.rs::process_restart_after_lost_receipt"
+    },
+    "EXEC-09": {
+      "status": "not_applicable",
+      "reason": "cross_node capability is not declared; single-host execution only."
+    },
+    "EXEC-S01": {
+      "status": "checked",
+      "by": "crates/duplix-conformance/tests/scenarios.rs::exec_s01_commit_dedupe_and_pending_recovery"
+    },
+    "EXEC-S02": {
+      "status": "checked",
+      "by": "crates/duplix-conformance/tests/scenarios.rs::exec_s02_revoke_before_commit_and_dispatch"
+    },
+    "EXEC-S03": {
+      "status": "checked",
+      "by": "crates/duplix-conformance/tests/scenarios.rs::exec_s03_single_permit_single_dispatch"
+    },
+    "EXEC-S04": {
+      "status": "exercised",
+      "by": "crates/duplix-runtime/tests/execution.rs::permit_start_and_partial_receipt"
+    },
+    "EXEC-S05": {
+      "status": "exercised",
+      "by": "crates/duplix-runtime/tests/execution.rs::conflicts_revoke_and_stop"
+    },
+    "EXEC-S06": {
+      "status": "exercised",
+      "by": "crates/duplix-runtime/tests/execution.rs::two_successive_restarts_and_memory_only_loss"
+    },
+    "EXEC-S07": {
+      "status": "exercised",
+      "by": "crates/duplix-runtime/tests/execution.rs::process_checkpoints_and_external_receipts"
+    },
+    "EXEC-S08": {
+      "status": "exercised",
+      "by": "crates/duplix-runtime/tests/execution.rs::durable_barrier_survives_restart_and_deleted_store_fails_closed"
+    },
+    "EXEC-S09": {
+      "status": "evidence_insufficient",
+      "reason": "Live model transport reconnection is exercised in Swift Transport/Assistant tests; Core+Shell covers Event::Reconnect state rules."
+    },
+    "EXEC-S10": {
+      "status": "exercised",
+      "by": "crates/duplix-runtime/tests/governance.rs::isolated_feedback_crosses_commit_only_while_valid"
+    }
+  },
+  "evidence": {
+    "explorer_depth": 9,
+    "explorer_distinct_states": 81972
+  }
+}

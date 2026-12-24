@@ -24,7 +24,7 @@ import DuplixCore
     var isPanelKey: () -> Bool = { false }
     var ownWindowQuartzFrames: () -> [CGRect] = { [] }
     var onDoubleEscape: () -> Void = {}
-    var onInterrupt: (String) -> Void = { _ in }
+    var onTakeover: () -> Void = {}
     var onRestoreCursor: (CGPoint) -> Void = { _ in }
 
     init(interruption: InputInterruption, sharedPointer: SharedPointerState) {
@@ -186,7 +186,7 @@ import DuplixCore
 
         let result = interruption.record(activity)
         if result.shouldInterrupt {
-            onInterrupt("你已接管，已停止。")
+            onTakeover()
         }
     }
 }

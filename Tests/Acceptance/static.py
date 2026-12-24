@@ -7,7 +7,7 @@ from pathlib import Path
 root = Path(__file__).resolve().parents[2]
 with tempfile.TemporaryDirectory() as tmp:
     tree = Path(tmp)
-    for source in ("Sources", "crates", "scripts", "Tests"):
+    for source in ("Sources", "crates", "scripts", "spec", "Tests"):
         shutil.copytree(root / source, tree / source)
     lint = ["bash", "scripts/lint.sh", "--static"]
     subprocess.run(lint, cwd=tree, stdout=subprocess.DEVNULL, check=True)
@@ -18,6 +18,7 @@ with tempfile.TemporaryDirectory() as tmp:
         ("ax-centralized", "AXUIElementSetAttributeValue(...)"),
         ("cgevent-post-centralized", "event.post(tap: .cghidEventTap)"),
         ("one-decision-loop", "let budget = TaskBudget()"),
+        ("protocol-single-step", "let t = step(&state, input)"),
         ("no-stray-print", 'print("debug")'),
     ]:
         file.write_text(original + "\n" + extra + "\n")

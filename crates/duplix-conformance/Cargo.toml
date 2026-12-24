@@ -1,0 +1,12 @@
+[package]
+name = "duplix-conformance"
+version = "0.4.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[dependencies]
+duplix-types = { path = "../duplix-types" }
+duplix-core = { path = "../duplix-core" }
+duplix-shell = { path = "../duplix-shell" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }

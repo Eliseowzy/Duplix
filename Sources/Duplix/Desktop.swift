@@ -419,7 +419,8 @@ extension TextInputTarget {
     private func post(_ event: CGEvent?) {
         guard let event else { return }
         event.setIntegerValueField(.eventSourceUserData, value: duplixEventTag)
-        postedInput = true
+        // Moving to a target alone has not clicked or scrolled it yet.
+        if event.type != .mouseMoved { postedInput = true }
         event.post(tap: .cghidEventTap)
     }
 
@@ -470,6 +471,7 @@ extension TextInputTarget {
             postMouse(downEvent, to: p)
             try await Task.sleep(for: .milliseconds(60))
 
+            guard heldButtons.contains(where: { $0.0 == button }) else { throw Failure.interrupted }
             let upEvent = CGEvent(mouseEventSource: source, mouseType: up, mouseCursorPosition: p, mouseButton: button)
             upEvent?.setIntegerValueField(.mouseEventClickState, value: Int64(n))
             if let idx = heldButtons.lastIndex(where: { $0.0 == button }) { heldButtons.remove(at: idx) }
@@ -568,6 +570,7 @@ extension TextInputTarget {
         post(downEvent)
         try await Task.sleep(for: .milliseconds(30))
 
+        guard heldKeys.contains(code) else { throw Failure.interrupted }
         heldKeys.removeAll { $0 == code }
         let upEvent = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false)
         upEvent?.flags = flags
@@ -575,6 +578,7 @@ extension TextInputTarget {
         try await Task.sleep(for: .milliseconds(30))
 
         for (flag, key) in modifiers.reversed() {
+            guard heldModifiers.contains(where: { $0.1 == key }) else { throw Failure.interrupted }
             flags.remove(flag)
             heldModifiers.removeAll { $0.1 == key }
             let event = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: false)
@@ -661,6 +665,7 @@ extension TextInputTarget {
                 beginMouseOwnership()
                 try await click(p, right: false, count: 1)
                 if entry.info.isTextInput {
+                    try checkDispatch()
                     entry.node.set(kAXFocusedAttribute, kCFBooleanTrue)
                 }
                 return ActionReceipt("Clicked #\(id) \(label)\(coordTag)\(suffix).", point: norm.map { [$0.x, $0.y] })
@@ -698,6 +703,7 @@ extension TextInputTarget {
         } else {
             try await verifyTarget(action, on: shot, approval: approval)
         }
+        try checkDispatch()
         try await entry.node.acquireFocus()
         try await type(text, enter: enter, target: entry.node, recheckReturn: approval == nil ? shot : nil)
         return ActionReceipt("Typed into #\(id) \(label)\(enter ? " and pressed Return" : "")\(coordTag).", point: norm.map { [$0.x, $0.y] })
@@ -774,6 +780,7 @@ extension TextInputTarget {
         try checkDispatch()
         let app = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
         for _ in 0..<30 where !app.isActive {
+            try checkDispatch()
             app.activate()
             try await Task.sleep(for: .milliseconds(100))
         }

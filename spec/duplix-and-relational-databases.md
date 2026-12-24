@@ -2,7 +2,7 @@
 
 **从数据独立性到可移植的 Agent 执行模型**
 
-本文讨论 Duplix 的设计取舍和长期方向。具体的执行规则见 [Duplix Agent Execution Model v0.1](agent-execution-model.md)。下文的跨设备场景和诊断界面用于推演设计，尚未成为产品功能。
+本文为资料性内容，不构成符合性要求。本文讨论 Duplix 的设计取舍和长期方向。具体的执行规则见 [Duplix Agent Execution Model v0.1](agent-execution-model.md)。下文的跨设备场景和诊断界面用于推演设计，尚未成为产品功能。
 
 ## 1. 换掉实现以后，什么应该保持不变？
 

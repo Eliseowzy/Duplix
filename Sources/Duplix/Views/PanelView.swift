@@ -32,14 +32,15 @@ private struct DragGrip: View {
 
 struct PanelView: View {
     @ObservedObject var model: Assistant
+    @FocusState private var editingUpdate: Bool
 
     private var caption: String { model.status.isEmpty ? model.answer : model.status }
     private var height: CGFloat {
-        if model.config { return model.profile.service == .openAICompatible ? 504 : 420 }
+        if model.config { return SettingsView.panelHeight(for: model.profile.service) }
         if model.consentNeeded { return 300 }
         if model.awaitingLocalApproval { return 230 }
         if !model.prompt.isEmpty { return 190 }
-        if !caption.isEmpty { return 154 }
+        if model.busy || !caption.isEmpty { return 154 }
         return 58
     }
 
@@ -58,16 +59,7 @@ struct PanelView: View {
     var body: some View {
         VStack(spacing: 0) {
             if model.config {
-                VStack(spacing: 12) {
-                    HStack {
-                        Text("模型设置").font(.system(size: 16, weight: .semibold))
-                        Spacer()
-                        Button { model.leaveSettings() }
-                            label: { Image(systemName: "xmark.circle.fill").font(.title2).foregroundStyle(.secondary) }
-                            .buttonStyle(.plain).accessibilityLabel("关闭")
-                    }
-                    SettingsView(model: model)
-                }.padding(18)
+                SettingsView(model: model)
             } else {
                 bar
                 if model.consentNeeded {
@@ -76,9 +68,9 @@ struct PanelView: View {
                     localApproval.padding(.horizontal, 16).padding(.bottom, 12)
                 } else if !model.prompt.isEmpty {
                     question.padding(.horizontal, 16).padding(.bottom, 12)
-                } else if !caption.isEmpty {
+                } else if model.busy || !caption.isEmpty {
                     HStack(alignment: .top, spacing: 8) {
-                        if model.busy {
+                        if model.busy && !model.composing && !model.takenOver {
                             ProgressView().controlSize(.small).padding(.top, 2)
                         }
                         ScrollView {
@@ -115,6 +107,7 @@ struct PanelView: View {
     private var placeholder: String {
         if model.awaitingLocalApproval { return "等待本机确认" }
         if !model.prompt.isEmpty { return "回复 Duplix…" }
+        if model.composing || model.takenOver { return "补充或修改要求，回车发送…" }
         if (model.busy || model.consentNeeded) && !model.question.isEmpty { return model.question }
         return "让 Duplix 替你操作电脑…"
     }
@@ -124,17 +117,37 @@ struct PanelView: View {
             DragGrip()
             TextField(placeholder, text: $model.draft)
                 .font(.system(size: 16, weight: .medium)).textFieldStyle(.plain)
-                .disabled(model.awaitingLocalApproval || model.consentNeeded || (model.busy && model.prompt.isEmpty))
+                .disabled(model.awaitingLocalApproval || model.consentNeeded || (model.busy && model.prompt.isEmpty && !model.composing))
+                .focused($editingUpdate)
+                .onChange(of: model.composing) { _, c in if c { editingUpdate = true } }
                 .onSubmit { model.submit() }
+                .onExitCommand { if model.composing { model.cancelInterjection() } }
+                .overlay {
+                    if model.busy && model.prompt.isEmpty && !model.composing && !model.awaitingLocalApproval {
+                        Color.clear.contentShape(Rectangle()).onTapGesture { model.beginInterjection() }
+                    }
+                }
             if model.busy && (model.recording || model.requesting) {
                 Button { model.abandonSupplement() } label: { Image(systemName: "mic.slash") }.help("放弃本次补充，继续原任务")
             }
             if model.recording {
                 Button { model.endVoice() } label: { Image(systemName: "mic.fill").foregroundStyle(.red) }.help("说完了")
-            } else if model.busy && !model.requesting && model.profile.service.isRealtime && !model.awaitingLocalApproval {
+            } else if model.busy && !model.requesting && !model.takenOver && !model.composing && model.profile.service.isRealtime && !model.awaitingLocalApproval {
                 Button { model.beginVoice() } label: { Image(systemName: "mic") }.help("边做边说 · 补充或修改要求")
             }
             if model.busy {
+                if model.prompt.isEmpty && !model.awaitingLocalApproval {
+                    if (model.composing || model.takenOver) && !model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Button { model.sendInterjection() } label: { Image(systemName: "arrow.up.circle.fill") }
+                            .help("发送并继续 · 回车")
+                    } else if model.takenOver {
+                        Button { model.resumeTask() } label: { Image(systemName: "play.circle.fill") }
+                            .help("查看当前屏幕后继续")
+                    } else {
+                        Button { model.takeOver() } label: { Image(systemName: "pause.circle.fill") }
+                            .help("接管 · 暂停任务，自己操作电脑")
+                    }
+                }
                 Button { model.interrupt("已停止") } label: { Image(systemName: "stop.circle.fill") }.help("停止 · 也可双按 Esc")
             } else if !model.consentNeeded {
                 if model.profile.service.isRealtime && !model.recording && model.draft.isEmpty {

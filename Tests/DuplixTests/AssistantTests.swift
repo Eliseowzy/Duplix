@@ -813,7 +813,7 @@ private final class MockHTTPProtocol: URLProtocol, @unchecked Sendable {
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
-    private static func readBody(of request: URLRequest) -> Data {
+    fileprivate static func readBody(of request: URLRequest) -> Data {
         if let body = request.httpBody { return body }
         guard let stream = request.httpBodyStream else { return Data() }
         stream.open()
@@ -846,6 +846,84 @@ private final class MockHTTPProtocol: URLProtocol, @unchecked Sendable {
     }
 
     override func stopLoading() {}
+}
+
+/// Hold the first Chat Completions request indefinitely. Only a deliberate
+/// cancellation can get the assistant to the next turn.
+private final class PausedChat: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    private static var bodies = [Data]()
+    static var requests: [Data] { lock.withLock { bodies } }
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let body = MockHTTPProtocol.readBody(of: request)
+        let count = Self.lock.withLock { Self.bodies.append(body); return Self.bodies.count }
+        guard count > 1 else { return }
+        let data = Data(#"{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"id":"new","type":"function","function":{"name":"finish_task","arguments":"{\"message\":\"updated\"}"}}]}}]}"#.utf8)
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
+@Test @MainActor func textInterjectionInterruptsPendingChatWithoutStartingANewTask() async throws {
+    let profile = Profile(service: .openAICompatible, model: "test", baseURL: "http://127.0.0.1:3425/v1")
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [PausedChat.self]
+    let eyes = FakeEyes()
+    let assistant = Assistant(connect: { try HTTPConversation(profile: $0, key: $1 ?? "", configuration: config) },
+                              hands: FakeHands(), eyes: eyes, consentStore: testConsent(profile),
+                              loadSettings: false, permitted: { true })
+    assistant.profile = profile
+    assistant.historyEnabled = { false }
+    assistant.start(.text("今日新闻"))
+    let id = assistant.executionID
+    try await waitFor { PausedChat.requests.count == 1 }
+    assistant.beginInterjection()
+    assistant.draft = "  "
+    assistant.sendInterjection()
+    try await Task.sleep(for: .milliseconds(100))
+    #expect(assistant.composing && eyes.captures == 1 && PausedChat.requests.count == 1)
+    assistant.draft = "只看科技"
+    assistant.sendInterjection()
+    assistant.sendInterjection()
+    try await waitFor { !assistant.busy }
+    #expect(assistant.answer == "updated" && assistant.executionID == id)
+    #expect(assistant.draft.isEmpty && !assistant.composing && eyes.captures == 2)
+    #expect(PausedChat.requests.count == 2)
+    let body = try #require(try JSONSerialization.jsonObject(with: PausedChat.requests.last!) as? Object)
+    let messages = try #require(body["messages"] as? [Object]).filter { $0["role"] as? String == "user" }
+    #expect(messages.count == 2)
+    let texts = messages.compactMap { ($0["content"] as? [Object])?.first?["text"] as? String }
+    #expect(texts.first?.contains("今日新闻") == true)
+    #expect(texts.last?.contains("只看科技") == true)
+}
+
+@Test @MainActor func submitDuringInterjectionSteersCurrentTaskDirectly() async throws {
+    let live = Live(), hands = FakeHands(), eyes = FakeEyes()
+    live.delay = .milliseconds(40)
+    live.queue = [tools(("click", ["coordinate": [1, 1]]), ("finish_task", ["message": "stale"])),
+                  tools(("finish_task", ["message": "updated"]))]
+    let assistant = make(live, hands: hands, eyes: eyes)
+    assistant.start(.text("今日新闻"))
+    let id = assistant.executionID
+    try await waitFor { live.sentReads == 1 }
+    assistant.beginInterjection()
+    assistant.draft = "只看本周"
+    assistant.submit()
+    try await waitFor { !assistant.busy }
+    #expect(assistant.answer == "updated" && assistant.executionID == id)
+    #expect(assistant.draft.isEmpty && !assistant.composing && eyes.captures == 2)
+    #expect(hands.actions.isEmpty && live.sent.count == 2)
+    let texts = try #require(live.sent.last).compactMap { event -> String? in
+        let item = (event["item"] as? Object) ?? event
+        guard item["role"] as? String == "user" else { return nil }
+        return (item["content"] as? [Object])?.first?["text"] as? String
+    }
+    #expect(texts.contains { $0.contains("只看本周") })
 }
 
 @Test @MainActor func responsesTasksReplayReasoningAndRetry() async throws {
@@ -995,6 +1073,34 @@ private final class MockHTTPProtocol: URLProtocol, @unchecked Sendable {
     func context() -> String { "fake" }
 }
 
+@Test @MainActor func manualTakeoverDiscardsInFlightCaptureAndKeepsOverlayClicksLocal() async throws {
+    let eyes = SuspendedEyes(), live = Live()
+    live.queue = [tools(("finish_task", ["message": "done"]))]
+    let assistant = make(live, eyes: eyes)
+    let monitor = InputMonitor(interruption: assistant.interruption, sharedPointer: assistant.sharedPointer)
+    monitor.isBusy = { assistant.busy && !assistant.takenOver }
+    monitor.ownWindowQuartzFrames = { [CGRect(x: 0, y: 0, width: 396, height: 146)] }
+    monitor.onTakeover = { assistant.takeOver() }
+    func click(_ p: CGPoint) throws {
+        let event = try #require(CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown,
+                                         mouseCursorPosition: p, mouseButton: .left))
+        event.setIntegerValueField(.eventSourceUnixProcessID, value: 0)
+        monitor.process(event: event, type: .leftMouseDown, allowRewrite: false)
+    }
+    assistant.start(.text("original"))
+    try await waitFor { eyes.pending != nil }
+    try click(CGPoint(x: 40, y: 110))
+    #expect(!assistant.takenOver)
+    try click(CGPoint(x: 500, y: 300))
+    eyes.pending?.resume()
+    try await Task.sleep(for: .milliseconds(100))
+    #expect(assistant.takenOver && live.sent.isEmpty && eyes.log == ["capture"])
+    assistant.resumeTask()
+    try await waitFor { !assistant.busy }
+    #expect(eyes.log == ["capture", "capture", "cleanup"])
+    #expect(live.sent.count == 1 && assistant.answer == "done")
+}
+
 @Test @MainActor func restartingWaitsForOldCaptureAndCleansUpExactlyOnce() async throws {
     let eyes = SuspendedEyes()
     let first = Live(), second = Live()
@@ -1100,6 +1206,9 @@ private func sampleReview(_ label: String = "删除") -> ActionReview {
     try await waitFor { assistant.prompt == "继续吗？" }
     assistant.answerPrompt("Yes, approved.")
     try await waitFor { assistant.awaitingLocalApproval }
+    assistant.beginInterjection()
+    assistant.takeOver()
+    #expect(!assistant.composing && !assistant.takenOver)
     assistant.draft = "同意"
     assistant.submit()
     assistant.answerPrompt("Yes, approved.")
@@ -1241,6 +1350,108 @@ private final class RejectedRequestProtocol: URLProtocol, @unchecked Sendable {
     #expect(hands.actions.isEmpty)
     #expect(outcome == .finished(message: "replanned", card: nil))
     #expect(live.outputs.count == 2)
+}
+
+@Test @MainActor func typedUpdateSupersedesOldBatchAndUsesUserRoleAcrossServices() async throws {
+    for profile in [Profile(service: .openAIResponses), Profile(service: .gemini), Profile(service: .openAI),
+                    Profile(service: .qwen), Profile(service: .deepSeek),
+                    Profile(service: .openAICompatible, model: "test", baseURL: "https://example.com/v1")] {
+        let live = Live(profile: profile), hands = FakeHands(), eyes = FakeEyes()
+        live.delay = .milliseconds(40)
+        live.queue = [tools(("click", ["coordinate": [1, 1]]), ("finish_task", ["message": "stale"])),
+                      tools(("finish_task", ["message": "updated"]))]
+        let assistant = make(live, profile: profile, hands: hands, eyes: eyes)
+        assistant.start(.text("新闻"))
+        try await waitFor { live.sentReads == 1 }
+        assistant.beginInterjection()
+        try await Task.sleep(for: .milliseconds(70))
+        #expect(assistant.composing && hands.actions.isEmpty && live.sent.count == 1 && eyes.captures == 1)
+        assistant.draft = "只看本周"
+        assistant.sendInterjection()
+        try await waitFor { !assistant.busy }
+        #expect(assistant.answer == "updated" && hands.actions.isEmpty && live.sent.count == 2)
+        let texts = try #require(live.sent.last).flatMap { event -> [String] in
+            let gemini = ((event["clientContent"] as? Object)?["turns"] as? [Object])?.first
+            let item = gemini ?? (event["item"] as? Object) ?? event
+            guard item["role"] as? String == "user" else { return [] }
+            let parts = (item["parts"] ?? item["content"]) as? [Object]
+            return parts?.compactMap { $0["text"] as? String } ?? []
+        }
+        #expect(texts.filter { $0.contains("只看本周") }.count == 1, "\(profile.service)")
+    }
+}
+
+@Test @MainActor func takeoverPreservesCompletedActionsAndRequiresExplicitContinuation() async throws {
+    let live = Live(), hands = FakeHands(), eyes = FakeEyes()
+    live.queue = [tools(("type", ["text": "done"])),
+                  tools(("click", ["coordinate": [1, 1]]), ("type", ["text": "stale"])),
+                  tools(("type", ["text": "remaining"])), tools(("finish_task", ["message": "complete"]))]
+    let assistant = make(live, hands: hands, eyes: eyes)
+    hands.onReview = { [weak assistant] action in
+        if case .click = action, let assistant {
+            #expect(assistant.interruption.record(.click).shouldInterrupt)
+            assistant.takeOver()
+        }
+        return nil
+    }
+    assistant.start(.text("complete both steps"))
+    let id = assistant.executionID
+    try await waitFor { assistant.takenOver }
+    assistant.beginInterjection()
+    assistant.draft = "private draft"
+    assistant.cancelInterjection()
+    try await Task.sleep(for: .milliseconds(350))
+    #expect(assistant.takenOver && assistant.busy && hands.releases >= 2)
+    #expect(eyes.captures == 2 && live.sent.count == 2 && hands.actions == [.type("done", enter: false)])
+    assistant.resumeTask()
+    assistant.resumeTask()
+    try await waitFor { !assistant.busy }
+    #expect(assistant.executionID == id && assistant.answer == "complete")
+    #expect(!assistant.takenOver && !assistant.canRetry)
+    #expect(eyes.captures >= 4 && hands.actions == [.type("done", enter: false), .type("remaining", enter: false)])
+    #expect(!String(describing: live.sent).contains("private draft"))
+    #expect(String(describing: live.sent).contains("handed control back"))
+}
+
+@Test @MainActor func takeoverDuringActionKeepsReceiptAndSkipsSameBatchFinish() async throws {
+    let live = Live(), hands = FakeHands(), eyes = FakeEyes()
+    live.queue = [tools(("type", ["text": "draft"]), ("finish_task", ["message": "stale"])),
+                  tools(("finish_task", ["message": "checked"]))]
+    let assistant = make(live, hands: hands, eyes: eyes)
+    hands.onPerform = { [weak assistant] _ in
+        assistant?.takeOver()
+        return "draft entered"
+    }
+    assistant.start(.text("draft and check"))
+    try await waitFor { assistant.takenOver }
+    try await Task.sleep(for: .milliseconds(80))
+    #expect(assistant.busy && live.sent.count == 1 && eyes.captures == 1)
+    assistant.resumeTask()
+    try await waitFor { !assistant.busy }
+    #expect(assistant.answer == "checked" && hands.actions == [.type("draft", enter: false)])
+    #expect(live.outputs.first == "draft entered" && live.outputs.last?.hasPrefix("Skipped") == true)
+}
+
+@Test @MainActor func pausedTaskCannotBeResumedAfterStopOrAuthorizationChanges() async throws {
+    for reason in ["stop", "revoke", "change", "clear"] {
+        let live = Live(), hands = FakeHands(), eyes = FakeEyes()
+        live.delay = .milliseconds(60)
+        live.queue = [tools(("type", ["text": "never"]))]
+        let assistant = make(live, hands: hands, eyes: eyes)
+        assistant.start(.text("test"))
+        try await waitFor { live.sentReads == 1 }
+        assistant.takeOver()
+        switch reason {
+        case "stop": assistant.interrupt()
+        case "revoke": assistant.revokeConsent()
+        case "change": assistant.profile = Profile(service: .gemini)
+        default: assistant.clear()
+        }
+        assistant.resumeTask()
+        try await waitFor { !assistant.busy && assistant.closing == nil }
+        #expect(!assistant.takenOver && !assistant.canRetry && eyes.captures == 1)
+        #expect(live.finished && hands.actions.isEmpty && live.sent.count == 1)
+    }
 }
 
 @Test @MainActor func completedWriteDisablesBlindRetryOnDisconnect() async throws {

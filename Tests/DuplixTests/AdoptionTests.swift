@@ -82,7 +82,23 @@ import DuplixCore
     let previous = try editor.checkedSettings(store)
     _ = try store.activate(profile, credential: Vault.account(profile), base: previous.generation)
     #expect(throws: Failure.self) { try editor.checkedSettings(store) }
+    editor.performSettingsChange("保存失败") { _ = try editor.checkedSettings(store) }
+    #expect(editor.status.contains("重新打开模型设置"))
     #expect(try store.view().generation == 1)
+}
+
+@Test @MainActor func settingsReportLeaseConflictsWithoutExposingStorageErrors() {
+    let editor = Assistant(loadSettings: false)
+    let draft = Profile(service: .openAICompatible, model: "local/vision", baseURL: "http://127.0.0.1:1234/v1")
+    editor.profile = draft
+    let reason = "检测到另一个 Duplix 实例，请先退出旧版本"
+    editor.performSettingsChange("保存失败") {
+        _ = try DesktopLease(peers: { throw Failure.stalled(reason) })
+    }
+    #expect(editor.status == reason)
+    #expect(editor.profile == draft)
+    editor.performSettingsChange("保存失败") { throw Failure.key }
+    #expect(editor.status == "保存失败")
 }
 
 @Test @MainActor func asyncCommitChecksInputBeforeAndAfterDispatch() async throws {

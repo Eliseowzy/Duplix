@@ -3,6 +3,26 @@ import Testing
 import DuplixCore
 @testable import Duplix
 
+@Test @MainActor func manualServiceChangesOnlyResetTheModelWhenTheServiceChanges() {
+    let assistant = Assistant(loadSettings: false)
+    let custom = Profile(service: .openAICompatible, model: "org/vision", baseURL: "https://example.com/v1")
+    assistant.profile = custom
+    assistant.secret = "test-only"
+    assistant.selectService(.openAICompatible)
+    #expect(assistant.profile == custom)
+    #expect(assistant.secret == "test-only")
+
+    assistant.selectService(.qwen)
+    #expect(assistant.profile.service == .qwen)
+    #expect(assistant.profile.model == Service.qwen.model)
+    #expect(assistant.secret.isEmpty)
+
+    assistant.selectService(.openAICompatible)
+    #expect(assistant.profile.model.isEmpty)
+    #expect(assistant.profile.modelsEndpoint?.absoluteString == "https://example.com/v1/models")
+    #expect(assistant.configurationIssue != nil)
+}
+
 private final class CatalogProtocol: URLProtocol, @unchecked Sendable {
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }

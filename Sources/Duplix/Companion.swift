@@ -50,7 +50,9 @@ import DuplixCore
             } else if model.busy {
                 state["kind"] = "running"
                 state["title"] = "Duplix"
-                if model.awaitingLocalApproval {
+                if model.takenOver || model.composing {
+                    state["text"] = "任务已暂停，请在 Mac 上继续"
+                } else if model.awaitingLocalApproval {
                     state["text"] = "请回到 Mac 核对操作"
                 } else if !model.prompt.isEmpty {
                     state["text"] = model.prompt

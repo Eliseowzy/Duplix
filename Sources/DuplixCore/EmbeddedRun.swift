@@ -234,10 +234,19 @@ import Foundation
     }
 
     public func beginAttempt(validate: () throws -> Void) async throws -> Int {
+        guard let id = try await beginAttempt(while: { true }, validate: validate) else { throw Invalid.rejected }
+        return id
+    }
+
+    /// A pause before dispatch leaves an unconsumed claim for Recheck. After
+    /// dispatch the caller always needs the attempt ID to file a receipt.
+    public func beginAttempt(while current: () -> Bool, validate: () throws -> Void) async throws -> Int? {
         let id = revision
         guard !dispatching, !started.contains(id), remaining > .zero else { throw Invalid.rejected }
+        guard current() else { return nil }
         try validate()
         _ = try await commit(["op": "claim", "revision": id])
+        guard current() else { return nil }
         try validate()
         guard remaining > .zero, id == revision else { throw Invalid.rejected }
         dispatching = true

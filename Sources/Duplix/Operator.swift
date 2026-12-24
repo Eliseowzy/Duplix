@@ -36,9 +36,14 @@ enum Input {
     private let interruption: InputInterruption
     private let deferWait: Duration
     private var watcher: Task<Void, Never>?
+    private var observationTask: Task<Shot, Error>?
     private var lastShot: Shot?
     var history: RunRecorder?
     private var speech: Data?
+    private var updates = [String]()
+    private var needsCapture = false
+    private var hasUpdate: Bool { speech != nil || !updates.isEmpty }
+    private var inputPending: Bool { inputID != nil || hasUpdate }
     /// Returns the user's reply, or nil if they stopped the task.
     var ask: (String) async -> String? = { _ in nil }
     // Headless clients have no trusted UI and must fail closed.
@@ -65,14 +70,37 @@ enum Input {
         hasAudio = true
         history?.add("补充语音")
         speech = (speech ?? Data()) + audio
-        releaseRecording()
+        releaseInput()
     }
 
-    func abandonSupplement() { releaseRecording() }
+    func abandonSupplement() { releaseInput() }
 
-    private func releaseRecording() {
-        if let id = recordingID {
-            do { try runtime?.release(id); recordingID = nil } catch { inputFailed = true }
+    // Block dispatch synchronously, including across an in-flight journal commit.
+    // Keep this run, its budget, tool receipts and outstanding verification intact.
+    func holdForUser() {
+        beginSupplement()
+        needsCapture = true
+        pause()
+        observationTask?.cancel()
+        conversation.interruptTurn()
+    }
+
+    func continueAfterInput(_ text: String) {
+        updates.append(text)
+        releaseInput()
+    }
+
+    private func waitForInput() async throws {
+        while inputID != nil {
+            try check()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try check()
+    }
+
+    private func releaseInput() {
+        if let id = inputID {
+            do { try runtime?.release(id); inputID = nil } catch { inputFailed = true }
         }
     }
 
@@ -85,14 +113,14 @@ enum Input {
     private enum Packet: Sendable {
         case frame(Data)
         case input(String?, Data?, Data)
-        case results([(String, String, String)], Data, Data?)
+        case results([(String, String, String)], Data, Data?, String?)
     }
 
     // The worker creates an isolated JSON value graph and transfers it once
     // to the transport. No mutable host or capture object crosses this boundary.
     private struct Encoded: @unchecked Sendable { let events: [Object] }
 
-    private func send(_ packet: Packet) async throws {
+    @discardableResult private func send(_ packet: Packet) async throws -> Bool {
         let generation = sessionGeneration
         let profile = conversation.wire.profile
         let encoded = await Task.detached(priority: .userInitiated) {
@@ -102,25 +130,53 @@ enum Input {
                 return Encoded(events: wire.frame(bytes))
             case .input(let text, let audio, let frame):
                 return Encoded(events: wire.turn(text: text, audio: audio, frame: frame))
-            case .results(let rows, let frame, let audio):
+            case .results(let rows, let frame, let audio, let text):
                 let calls = rows.map { (Call(id: $0.0, name: $0.1, arguments: [:]), $0.2) }
-                return Encoded(events: wire.results(calls, frame: frame, audio: audio))
+                return Encoded(events: wire.results(calls, frame: frame, audio: audio, text: text))
             }
         }.value
         try check()
         guard generation == sessionGeneration, !cleaned, !encoded.events.isEmpty else { throw Failure.interrupted }
+        guard !needsCapture else { return false }
         try authorize()
         try await conversation.send(encoded.events)
+        return true
+    }
+
+    /// A manual pause can land during capture, commit or encoding. Discard the
+    /// old frame in each case and pair the new one with the same tool receipts.
+    private func sendTurn(on initial: Shot, text: String? = nil, audio: Data? = nil,
+                          replying: Bool = false, includeContext: Bool = true) async throws -> Shot {
+        var shot = initial
+        while true {
+            if needsCapture { shot = try await capture() }
+            let pending = updates
+            let message = ([text].compactMap { $0 } + pending).joined(separator: "\n\n")
+            let packet: Packet
+            if replying {
+                var rows = results.map { ($0.0.id, $0.0.name, $0.1) }
+                if includeContext || !pending.isEmpty { rows[rows.count - 1].2 += "\n" + eyes.context() }
+                packet = .results(rows, shot.jpeg, audio, message.isEmpty ? nil : message)
+            } else {
+                let body = includeContext || !pending.isEmpty ? message + "\n\n" + eyes.context() : message
+                packet = .input(body.isEmpty ? nil : body, audio, shot.jpeg)
+            }
+            if try await send(packet) {
+                context.append(contentsOf: pending.map { "User update: " + $0 })
+                updates.removeFirst(pending.count)
+                return shot
+            }
+        }
     }
 
     private func watch() {
         watcher?.cancel()
-        guard conversation.wire.profile.service.isRealtime else { return }
+        guard conversation.wire.profile.service.isRealtime, !needsCapture else { return }
         let generation = sessionGeneration
         watcher = Task { [weak self] in
             for _ in 0..<2 {
                 try? await Task.sleep(for: .seconds(1.5))
-                guard let self, !Task.isCancelled,
+                guard let self, !Task.isCancelled, !self.needsCapture,
                       let shot = try? await self.eyes.capture(includeAccessibility: false),
                       !Task.isCancelled, generation == self.sessionGeneration else { continue }
                 if let last = self.lastShot {
@@ -140,12 +196,29 @@ enum Input {
         watcher = nil
     }
 
-    private func capture() async throws -> Shot {
-        try check()
-        let shot = try await eyes.capture()
-        try check()
-        lastShot = shot
-        return shot
+    private func capture(settle: Bool = false) async throws -> Shot {
+        while true {
+            try await waitForInput()
+            try authorize()
+            let shouldSettle = settle && !needsCapture
+            needsCapture = false
+            let observation = Task { [eyes] in
+                try Task.checkCancellation()
+                if shouldSettle { try await eyes.settle() }
+                try Task.checkCancellation()
+                return try await eyes.capture()
+            }
+            observationTask = observation
+            let result = await withTaskCancellationHandler {
+                await observation.result
+            } onCancel: { observation.cancel() }
+            observationTask = nil
+            try check()
+            if needsCapture { continue }
+            let shot = try result.get()
+            lastShot = shot
+            return shot
+        }
     }
 
     private func begin(_ input: Input) async throws -> Shot {
@@ -155,17 +228,17 @@ enum Input {
         try await conversation.awaiting(min(left, setupTimeout), onTimeout: error) {
             try await conversation.setup(Self.instructions, tools: Self.tools)
         }
-        let shot = try await capture()
+        var shot = try await capture()
         try authorize()
         let wire = conversation.wire
         switch input {
         case .text(let goal):
-            try await send(.input(goal + "\n\n" + eyes.context(), nil, shot.jpeg))
+            shot = try await sendTurn(on: shot, text: goal)
         case .audio(let audio):
             guard wire.profile.service.isRealtime else {
                 throw Failure.unsupportedVoice
             }
-            try await send(.input(eyes.context(), audio, shot.jpeg))
+            shot = try await sendTurn(on: shot, audio: audio)
         }
         history?.capture(shot.jpeg)
         watch()
@@ -179,7 +252,7 @@ enum Input {
     private var output = ""
     private var buffered = [Event]()
     private var approval: ActionReview?
-    private var recordingID: UUID?
+    private var inputID: UUID?
     private var inputFailed = false
     private var activeScope = false
     private var cleaned = false
@@ -200,9 +273,9 @@ enum Input {
     var unsafeToRepeat: Bool { runtime?.unsafeToRepeat ?? false }
 
     func beginSupplement() {
-        guard recordingID == nil else { return }
+        guard inputID == nil else { return }
         let id = UUID()
-        recordingID = id
+        inputID = id
         do { try runtime?.block(id) } catch { inputFailed = true }
     }
 
@@ -237,9 +310,9 @@ enum Input {
             try enabler.attach(lease)
             enabler.restoreAfterCrash()
             desktop.validateDispatch = { [weak self, weak lease] in
-                guard let self, let lease, self.recordingID == nil, self.speech == nil,
-                      !self.inputFailed else { throw Failure.interrupted }
+                guard let self, let lease, !self.inputFailed else { throw Failure.interrupted }
                 try self.check()
+                if self.inputPending { throw DeferredAction(reason: "User input pending. Reconsider the batch.") }
                 try lease.validate()
             }
         }
@@ -267,7 +340,7 @@ enum Input {
         }
         runtime = run
         didCreate?()
-        if let recordingID { try run.block(recordingID) }
+        if let inputID { try run.block(inputID) }
         do {
             try check()
             return try await advance(input, goal: goal, run: run)
@@ -299,13 +372,15 @@ enum Input {
             let item = work.removeFirst()
             switch item.kind {
             case "model":
+                if needsCapture { try await waitForInput() }
                 if item.retry == true {
                     guard try remaining() > .seconds(1) else { throw Failure.limit }
                     try await Task.sleep(for: .seconds(1))
                     try check()
                     try authorize()
                     if disconnected {
-                        guard let reconnect, recordingID == nil, !hasAudio else { throw Failure.interrupted }
+                        try await waitForInput()
+                        guard let reconnect, !hasAudio else { throw Failure.interrupted }
                         pause()
                         sessionGeneration += 1
                         conversation.close()
@@ -324,9 +399,9 @@ enum Input {
                     if disconnected { throw URLError(.networkConnectionLost) }
                     work += try await receive(run)
                 } catch let error as URLError where error.code == .networkConnectionLost {
-                    try check()
                     pause()
-                    guard reconnect != nil, !hasAudio, !context.isEmpty, output.isEmpty, recordingID == nil,
+                    try await waitForInput()
+                    guard reconnect != nil, !hasAudio, !context.isEmpty, output.isEmpty, inputID == nil,
                           let retry = try? await run.record(["kind": "reconnect"]) else {
                         throw Failure.stalled("连接已断开，无法核实完整上下文，请先检查任务结果")
                     }
@@ -340,9 +415,9 @@ enum Input {
                 }
                 output = ""
                 shot = try await capture()
-                let text = item.nudge == true ? "Continue the task based on the current screen, or call finish_task when done.\n" + eyes.context() : nil
+                let text = item.nudge == true ? "Continue the task based on the current screen, or call finish_task when done." : nil
                 try authorize()
-                try await send(.input(text, takeSpeech(), shot.jpeg))
+                shot = try await sendTurn(on: shot, text: text, audio: takeSpeech(), includeContext: text != nil)
                 history?.capture(shot.jpeg)
                 watch()
             case "ask", "prepare", "confirm", "execute":
@@ -367,8 +442,8 @@ enum Input {
                     let resume = interruption.resumeDeadline(for: .mouseButton, capturedAt: shot.capturedAt)
                     let delay = max(deferWait, resume.map { ContinuousClock.now.duration(to: $0) } ?? .zero)
                     if delay > .zero { try await Task.sleep(for: delay) }
-                } else if item.settle == true { try await eyes.settle() }
-                if item.inspection != true { shot = try await capture() }
+                }
+                if item.inspection != true { shot = try await capture(settle: item.settle == true && item.deferred != true) }
                 else { shot = shot.withTable(eyes.tableID) }
                 work += try await run.record(["kind": "observed", "before": observation(previous), "after": observation(shot)])
             case "reply":
@@ -378,7 +453,6 @@ enum Input {
                     results[last].1 += " (" + note + ")"
                     history?.result(results[last].1)
                 }
-                if item.inspection != true { results[last].1 += "\n" + eyes.context() }
                 try authorize()
                 if let goal = reattach {
                     guard let question = calls.first?.arguments["question"] as? String else { throw Failure.protocolError }
@@ -386,7 +460,7 @@ enum Input {
                     shot = try await begin(.text(goal + "\nClarification: " + question + "\n" + results[last].1))
                 } else {
                     do {
-                        try await send(.results(results.map { ($0.0.id, $0.0.name, $0.1) }, shot.jpeg, takeSpeech()))
+                        shot = try await sendTurn(on: shot, audio: takeSpeech(), replying: true, includeContext: item.inspection != true)
                     } catch let error as URLError where error.code == .networkConnectionLost { disconnected = true }
                 }
                 if item.inspection != true { history?.capture(shot.jpeg) }
@@ -428,6 +502,11 @@ enum Input {
 
     private func receive(_ run: EmbeddedRun) async throws -> [EmbeddedRun.Work] {
         while true {
+            if needsCapture, conversation is HTTPConversation, buffered.isEmpty {
+                try await waitForInput()
+                output = ""
+                return try await run.record(["kind": "end", "output": "", "speech": true])
+            }
             let left = try remaining()
             let turnLeft = ContinuousClock.now.duration(to: modelDeadline ?? .now)
             let error: Failure = left < turnLeft ? .limit : .timeout("模型响应超时，已停止。")
@@ -443,6 +522,7 @@ enum Input {
                     guard received.count <= 256 else { throw Failure.protocolError }
                     buffered = received
                 } catch Failure.retryable(let status) {
+                    if needsCapture { continue }
                     do { return try await run.record(["kind": "retry_model", "status": status]) }
                     catch { throw Failure.server(ServiceIssue(code: nil, status: status)) }
                 }
@@ -458,23 +538,17 @@ enum Input {
                 pause()
                 if !output.isEmpty { history?.add("模型回复", output) }
                 output = ""
-                if inputFailed { throw Failure.interrupted }
-                while recordingID != nil {
-                    try check()
-                    try await Task.sleep(for: .milliseconds(25))
-                }
+                try await waitForInput()
                 calls = batch
                 results = []
                 let proposals: [Object] = batch.map { ["id": $0.id, "name": $0.name, "arguments": $0.arguments] }
-                return try await run.record(["kind": "tools", "calls": proposals, "superseded": speech != nil])
+                return try await run.record(["kind": "tools", "calls": proposals, "superseded": hasUpdate])
             case .end:
                 buffered.removeAll()
                 pause()
-                while recordingID != nil {
-                    try check()
-                    try await Task.sleep(for: .milliseconds(25))
-                }
-                return try await run.record(["kind": "end", "output": output, "speech": speech != nil])
+                try await waitForInput()
+                if hasUpdate { output = "" }
+                return try await run.record(["kind": "end", "output": output, "speech": hasUpdate])
             default: break
             }
         }
@@ -487,7 +561,11 @@ enum Input {
         var status = "performed"
         var receipt: ActionReceipt
         var attempt: Int?
+        var performing = false
         do {
+            if item.kind != "execute", inputPending {
+                throw DeferredAction(reason: "User input pending. Reconsider the batch.")
+            }
             if item.kind == "prepare" || item.kind == "ask" {
                 try check()
                 history?.add(Self.describe(action), call: call)
@@ -505,7 +583,7 @@ enum Input {
                     approval = nil
                     if case .inspectUI = action {} else { approval = try await hands.review(action, on: shot) }
                     try check()
-                    if inputFailed || recordingID != nil || speech != nil {
+                    if inputPending {
                         throw DeferredAction(reason: "User input pending. Reconsider the batch.")
                     }
                     return try await run.record(["kind": "reviewed", "required": approval != nil])
@@ -518,32 +596,40 @@ enum Input {
                     guard try await hands.review(action, on: shot) == approval else {
                         throw DeferredAction(reason: "The target changed during confirmation. Check the new screen.")
                     }
-                    if inputFailed || recordingID != nil || speech != nil { throw DeferredAction(reason: "User input pending.") }
+                    if inputFailed || inputPending { throw DeferredAction(reason: "User input pending.") }
                 }
                 return try await run.record(["kind": "decision", "approved": accepted])
             } else {
                 guard item.action == action, item.reviewed == (approval != nil) else { throw Failure.protocolError }
-                attempt = try await run.beginAttempt {
+                attempt = try await run.beginAttempt(while: { !inputPending }) {
                     try check()
-                    guard recordingID == nil, speech == nil, interruption.isActiveActionValid() else { throw Failure.interrupted }
+                    guard inputPending || interruption.isActiveActionValid() else { throw Failure.interrupted }
                     try authorize()
                     if hands is Desktop { try DesktopLease.checkPeers() }
                 }
+                if attempt == nil {
+                    endScope()
+                    try await waitForInput()
+                    return try await run.record(["kind": "recheck"])
+                }
+                if inputPending { throw DeferredAction(reason: "User input pending. Reconsider the batch.") }
                 progress(run.steps + 1, Self.describe(action))
                 if approval != nil { status = "reviewed" }
                 if case .inspectUI(let query) = action {
                     receipt = ActionReceipt(await eyes.inspect(query: query, on: shot))
                 } else {
+                    performing = true
                     receipt = try await hands.perform(action, on: shot, approval: approval)
                 }
             }
-        } catch let failure where attempt != nil && (hands as? Desktop)?.postedInput == true {
+        } catch let failure where performing && (hands as? Desktop)?.postedInput == true {
             // A refusal or takeover after posting input cannot prove non-execution.
             if let desktop = hands as? Desktop {
                 hands.releaseAll()
                 _ = try? await run.record(["kind": "result", "status": status, "message": "partial input",
                                    "impact": desktop.partialImpact], attempt: attempt)
             }
+            if inputPending { throw Failure.stalled("操作可能只完成了一部分，已停止。请在目标应用中核对结果。") }
             throw failure
         } catch let deferred as DeferredAction {
             status = "deferred"
@@ -555,6 +641,7 @@ enum Input {
         }
         endScope()
         history?.result(receipt.message, point: receipt.point)
-        return try await run.record(["kind": "result", "status": status, "message": receipt.message], attempt: attempt)
+        return try await run.record(["kind": "result", "status": status, "message": receipt.message,
+                                     "superseded": inputPending], attempt: attempt)
     }
 }

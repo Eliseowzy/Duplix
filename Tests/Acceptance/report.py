@@ -66,14 +66,14 @@ log = args.log.read_text()
 expected = set()
 for prefix, count, width in [
     ("ARCH-", 5, 3), ("INV-", 20, 3), ("EVAL-", 11, 3), ("ADAPT-", 13, 3),
-    ("", 9, 2), ("E", 8, 2), ("A", 11, 2),
+    ("EXEC-", 9, 2), ("EVAL-", 8, 2), ("ADAPT-", 11, 2),
     ("EXEC-S", 10, 2), ("EVAL-S", 5, 2), ("ADAPT-S", 6, 2), ("X", 20, 2)
 ]:
     expected.update(f"{prefix}{i:0{width}d}" for i in range(1, count + 1))
 matrix = {}
 for key, status, note in re.findall(r"^\| ([^|\n]+) \| (通过|证据不足|不适用|不通过) \| ([^|\n]+) \|$", doc, re.M):
     for item in key.split("、"):
-        if item in matrix or (status == "不适用" and item not in {"09", "A08", "A09", "A11", "ADAPT-009"}):
+        if item in matrix or (status == "不适用" and item not in {"EXEC-09", "ADAPT-08", "ADAPT-09", "ADAPT-11", "ADAPT-009"}):
             raise SystemExit(f"Invalid status or duplicate {item}")
         matrix[item] = {"status": status, "evidence": note}
 if set(matrix) != expected:

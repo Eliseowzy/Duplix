@@ -41,6 +41,8 @@ import DuplixCore
     @Published var answer = ""
     @Published var status = ""
     @Published var busy = false
+    @Published private(set) var composing = false
+    @Published private(set) var takenOver = false
     @Published var recording = false
     @Published var continuous = false
     @Published var speak = false
@@ -126,7 +128,8 @@ import DuplixCore
     private let permitted: () -> Bool
     private var task: Task<Void, Never>?
     private var connection: Conversation?
-    private var activeOperator: Operator?
+    @Published private var activeOperator: Operator?
+    private var runProfile: Profile?
     private var micTimeout: Task<Void, Never>?
     private var reply: CheckedContinuation<String?, Never>?
     private var pending: Input?
@@ -245,6 +248,9 @@ import DuplixCore
         connection = nil
         if activeOperator?.unsafeToRepeat == true { retryGoal = nil }
         activeOperator = nil
+        runProfile = nil
+        composing = false
+        takenOver = false
         hands.releaseAll()
         desktop?.restoreParkedCursor()
         interruption.reset()
@@ -308,10 +314,83 @@ import DuplixCore
 
     // MARK: Tasks
 
+    var canInterject: Bool {
+        busy && activeOperator != nil && !config && prompt.isEmpty && !awaitingLocalApproval &&
+            !recording && !requesting && !composing
+    }
+
+    private func holdForUser(_ op: Operator) {
+        op.holdForUser()
+        hands.releaseAll()
+        desktop?.restoreParkedCursor()
+        showPointer?(nil)
+        setOverlayPassThrough?(false)
+        retryGoal = nil
+    }
+
+    func beginInterjection() {
+        guard canInterject, let activeOperator else { return }
+        if !takenOver { holdForUser(activeOperator) }
+        composing = true
+        status = "已暂停 · 输入补充后回车发送，Esc 取消"
+    }
+
+    func takeOver() {
+        guard busy, !takenOver, prompt.isEmpty, !awaitingLocalApproval else { return }
+        guard runProfile != nil else { interrupt("已停止"); return }
+        if voiceRun != nil { abandonSupplement() }
+        if !composing, let activeOperator { holdForUser(activeOperator) }
+        takenOver = true
+        composing = false
+        retryGoal = nil
+        status = "你已接管 · 点 ▶ 继续，或输入补充后回车"
+        history?.add("用户接管")
+    }
+
+    func cancelInterjection() {
+        guard composing else { return }
+        draft = ""
+        if takenOver { composing = false; return }
+        continueTask()
+    }
+
+    func sendInterjection() {
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard composing || takenOver, !text.isEmpty else { return }
+        continueTask(update: text)
+    }
+
+    func resumeTask() {
+        guard takenOver, !composing else { return }
+        continueTask()
+    }
+
+    private func continueTask(update: String? = nil) {
+        guard busy, prompt.isEmpty, !awaitingLocalApproval else { return }
+        guard profile == runProfile, hasConsent, permitted() else {
+            interrupt("模型、授权或系统权限已变更，任务已停止")
+            return
+        }
+        var message = takenOver ? "I have handed control back to you." : "Continue the current task."
+        message += " Check the latest screen and previous results. Only do unfinished work. Do not repeat completed actions."
+        if let update {
+            message += "\nUpdated instructions:\n" + update
+            history?.add("补充指令")
+        }
+        if takenOver { history?.add("继续任务") }
+        draft = ""
+        composing = false
+        takenOver = false
+        interruption.reset()
+        yieldFocus?()
+        status = update == nil ? "正在重新查看屏幕…" : "已收到补充，正在调整…"
+        activeOperator?.continueAfterInput(message)
+    }
+
     /// The text bar: answers a pending question, otherwise starts a new goal.
     func submit() {
         guard !awaitingLocalApproval else { return }
-        if busy && prompt.isEmpty { return }
+        if busy && prompt.isEmpty { sendInterjection(); return }
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         draft = ""
@@ -449,6 +528,7 @@ import DuplixCore
         if historyEnabled() {
             history = RunRecorder(store: historyStore, goal: question, profile: profile)
         }
+        runProfile = approvedProfile
         busy = true
         startedAt = Date()
         elapsed = 0
@@ -506,13 +586,14 @@ import DuplixCore
                 }
                 op.history = assistant.history
                 assistant.activeOperator = op
+                if assistant.takenOver { assistant.holdForUser(op) }
                 op.ask = { [weak assistant] question in await assistant?.ask(question) }
                 op.confirm = { [weak assistant] message in
                     guard let assistant, assistant.epoch == id else { return false }
                     return await assistant.confirmLocally(message)
                 }
                 op.progress = { [weak assistant] step, text in
-                    guard let assistant, assistant.epoch == id else { return }
+                    guard let assistant, assistant.epoch == id, !assistant.composing, !assistant.takenOver else { return }
                     assistant.status = step == 0 ? text : "第 \(step) 步 · \(text)"
                 }
                 let outcome = try await op.run(input)
@@ -553,6 +634,7 @@ import DuplixCore
 
     /// Starts listening. While a task runs, speech steers it instead of replacing it.
     func beginVoice(automatic: Bool = false) {
+        guard !takenOver, !composing else { return }
         guard profile.service.isRealtime else {
             status = "当前模型暂不支持语音输入，请直接输入文字"
             return
@@ -631,7 +713,7 @@ import DuplixCore
 
     /// Speech during a task updates it instead of replacing it.
     @discardableResult func steer(_ audio: Data) -> Bool {
-        guard profile.service.isRealtime, busy, let activeOperator else { return false }
+        guard profile.service.isRealtime, busy, !composing, !takenOver, let activeOperator else { return false }
         activeOperator.say(audio)
         status = "已收到补充，会在下一步生效"
         return true

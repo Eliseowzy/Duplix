@@ -131,15 +131,16 @@ import DuplixCore
         }
     }
 
-    private func panelCanFocus(busy: Bool, prompt: String, config: Bool) -> Bool {
-        !busy || !prompt.isEmpty || config
+    private func panelCanFocus(busy: Bool, prompt: String, config: Bool, composing: Bool? = nil) -> Bool {
+        !busy || !prompt.isEmpty || config || (composing ?? model.composing)
     }
 
-    private func syncPanelFocusPolicy(busy: Bool? = nil, prompt: String? = nil, config: Bool? = nil) {
+    private func syncPanelFocusPolicy(busy: Bool? = nil, prompt: String? = nil, config: Bool? = nil, composing: Bool? = nil) {
         let canFocus = panelCanFocus(
             busy: busy ?? model.busy,
             prompt: prompt ?? model.prompt,
-            config: config ?? model.config
+            config: config ?? model.config,
+            composing: composing
         )
         panel.allowKey = canFocus
         if !canFocus {
@@ -207,7 +208,7 @@ import DuplixCore
         if let screen = NSScreen.main {
             panel.setFrameTopLeftPoint(CGPoint(x: screen.visibleFrame.midX - 198, y: screen.visibleFrame.maxY - 10))
         }
-        model.resizePanel?(model.config ? 420 : 58)
+        model.resizePanel?(model.config ? SettingsView.panelHeight(for: model.profile.service) : 58)
     }
 
     private func bindModel(monitorInput: Bool) {
@@ -226,10 +227,18 @@ import DuplixCore
                 self?.historyWindow = nil
                 if monitorInput { self?.inputMonitor.start() }
             }
-            self?.overlays.glow(busy)
             self?.statusItem?.button?.image = Self.menuBarIcon(busy: busy)
             self?.inputMonitor.resetBaseline()
             self?.syncPanelFocusPolicy(busy: busy)
+        }.store(in: &watchers)
+        model.$busy.combineLatest(model.$takenOver, model.$composing)
+            .map { $0 && !$1 && !$2 }
+            .removeDuplicates()
+            .sink { [weak self] in self?.overlays.glow($0) }
+            .store(in: &watchers)
+        model.$composing.removeDuplicates().sink { [weak self] composing in
+            self?.syncPanelFocusPolicy(composing: composing)
+            if composing { self?.panel.makeKey() }
         }.store(in: &watchers)
         model.$prompt.removeDuplicates().sink { [weak self] prompt in
             self?.syncPanelFocusPolicy(prompt: prompt)
@@ -237,7 +246,10 @@ import DuplixCore
         model.$config.removeDuplicates().sink { [weak self] config in
             self?.syncPanelFocusPolicy(config: config)
         }.store(in: &watchers)
-        inputMonitor.isBusy = { [weak self] in self?.model.busy ?? false }
+        inputMonitor.isBusy = { [weak self] in
+            guard let self else { return false }
+            return self.model.busy && !self.model.takenOver
+        }
         inputMonitor.isPromptOpen = { [weak self] in !(self?.model.prompt.isEmpty ?? true) }
         inputMonitor.isPanelKey = { [weak self] in self?.panel.isKeyWindow ?? false }
         inputMonitor.ownWindowQuartzFrames = { [weak self] in
@@ -247,9 +259,7 @@ import DuplixCore
             self?.model.clear()
             self?.overlays.show(nil)
         }
-        inputMonitor.onInterrupt = { [weak self] reason in
-            self?.model.interrupt(reason)
-        }
+        inputMonitor.onTakeover = { [weak self] in self?.model.takeOver() }
         inputMonitor.onRestoreCursor = { [weak self] parked in
             self?.model.restoreCursor(to: parked)
         }
