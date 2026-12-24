@@ -4,7 +4,8 @@ import { promisify } from 'node:util'
 import { writeFile } from 'node:fs/promises'
 import { listen } from './recipient.mjs'
 
-const [, , directory, countArg = '120'] = process.argv
+const [, , directory, countArg = '120', candidate] = process.argv
+assert.match(candidate, /^[0-9a-f]{7,40}$/)
 const count = Number(countArg)
 assert.ok(Number.isInteger(count) && count > 0 && count <= 120)
 
@@ -96,7 +97,7 @@ async function measure(mode, version, n, extra = []) {
 const result = { count, groups: [] }
 for (const mode of Object.keys(paths)) {
   const base = await measure(mode, '85a4653', count)
-  const current = await measure(mode, '89c43b8', count)
+  const current = await measure(mode, candidate, count)
   for (const group of [base, current]) {
     for (const [idx, { picture, sound }] of group.patterns.entries()) {
       const n = group.rows.filter(row => row.pattern === idx).length

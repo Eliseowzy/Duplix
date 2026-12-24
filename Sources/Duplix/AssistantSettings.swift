@@ -13,13 +13,15 @@ extension Assistant {
     struct Source {
         let profile: Profile
         let legacyMinutes: Int?
+        var generation = 0
+        var importedMinutes: Int?
 
         static func read(_ defaults: UserDefaults, store: ConfigurationStore) throws -> Source {
             let view = try store.view()
             if let active = view.current {
                 let profile = try active.profile
                 guard try Vault.account(profile) == active.credential_ref else { throw Failure.key }
-                return Source(profile: profile, legacyMinutes: nil)
+                return Source(profile: profile, legacyMinutes: nil, generation: view.generation, importedMinutes: view.imported_minutes)
             }
             guard view.generation == 0 else { throw Failure.protocolError }
             guard defaults.object(forKey: "duplix.profile") != nil else {
@@ -75,14 +77,20 @@ extension Assistant {
         config = false
     }
 
+    func checkedSettings(_ store: ConfigurationStore) throws -> ConfigurationStore.View {
+        let current = try store.view()
+        guard current.generation == editingGeneration else { throw Failure.protocolError }
+        return current
+    }
+
     func save() {
         if let issue = configurationIssue { status = issue; return }
         do {
             let store = ConfigurationStore.local
             let lease = try DesktopLease()
             defer { withExtendedLifetime(lease) {} }
+            let prior = try checkedSettings(store)
             try store.collect(Vault.forget)
-            let prior = try store.view()
             var candidate = profile
             // A key referenced by a legacy account could have been overwritten
             // by an older binary. Never copy or silently reuse that item.
@@ -101,8 +109,10 @@ extension Assistant {
             guard try Vault.secret(for: candidate) == key else { throw Failure.key }
             try lease.validate()
             let source = try? Source.read(.standard, store: store)
+            let minutes = source?.profile == profile ? source?.legacyMinutes : nil
             let active = try store.activate(candidate, credential: account, base: prior.generation,
-                                            importedMinutes: source?.profile == profile ? source?.legacyMinutes : nil)
+                                            importedMinutes: minutes,
+                                            legacyReference: minutes == nil ? nil : try Vault.account(profile))
             guard let selected = try active.current?.profile else { throw Failure.protocolError }
             profile = selected
             if !hasConsent { revokeConsent() }
@@ -119,11 +129,12 @@ extension Assistant {
             let store = ConfigurationStore.local
             let lease = try DesktopLease()
             defer { withExtendedLifetime(lease) {} }
-            let view = try store.view()
+            let view = try checkedSettings(store)
             guard let previous = view.previous else { status = "没有可用的上一版配置"; return }
             let candidate = try previous.profile
             _ = try Vault.secret(for: candidate)
-            _ = try store.rollback(previous, base: view.generation)
+            try lease.validate()
+            editingGeneration = try store.rollback(previous, base: view.generation).generation
             profile = candidate
             secret = ""
             if !hasConsent { revokeConsent() }
@@ -133,7 +144,13 @@ extension Assistant {
 
     func forget() {
         do {
+            guard profile.credentialID != nil else { throw Failure.key }
+            let lease = try DesktopLease()
+            defer { withExtendedLifetime(lease) {} }
+            let current = try checkedSettings(.local)
             let account = try Vault.account(profile)
+            guard current.current?.credential_ref == account else { throw Failure.key }
+            try lease.validate()
             try ConfigurationStore.local.disable(credential: account)
             try Vault.forget(account)
             secret = ""

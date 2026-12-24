@@ -6,7 +6,39 @@ import DuplixCore
 
 @MainActor final class Host: NSObject, NSApplicationDelegate {
     let model = Assistant(loadSettings: !CommandLine.arguments.contains("--panel-test"))
-    let reviews = ReviewBoard()
+    let reviews = ReviewBoard(policy: .local)
+    private var companion: CompanionPipe?
+    private var companionMenu: NSMenuItem?
+
+    @objc private func disconnectCompanion() {
+        companion?.revoke()
+        companion = nil
+        companionMenu?.isHidden = true
+    }
+
+    private func offerCompanion() {
+        guard CommandLine.arguments.dropFirst().first == "--companion-stdio" else { return }
+        let alert = NSAlert()
+        alert.messageText = "允许本次 G2 本机连接？"
+        alert.informativeText = "启动此应用的本机程序可以代表你提交任务、回答问题、查看文字结果及停止它发起的任务。只在你主动启动了可信的 G2 桥接时允许。敏感操作仍须在 Mac 确认。隐藏面板或锁屏将断开。"
+        alert.addButton(withTitle: "拒绝")
+        alert.addButton(withTitle: "允许本次连接")
+        guard alert.runModal() == .alertSecondButtonReturn else {
+            FileHandle.standardOutput.write(Data("{\"revoked\":true}\n".utf8))
+            return
+        }
+        let pipe = CompanionPipe(Companion(model: model), model: model) { [weak self] action in
+            guard let self else { return false }
+            return action == "stop" || (self.panel.isVisible && self.panel.occlusionState.contains(.visible))
+        }
+        model.onRevokeConsent = { [weak self] in self?.disconnectCompanion() }
+        companion = pipe
+        companionMenu?.isHidden = false
+        Task {
+            await pipe.serve()
+            if self.companion === pipe { self.disconnectCompanion() }
+        }
+    }
     private var reviewWindow: NSWindow?
     private var reviewClose: AnyCancellable?
 
@@ -47,6 +79,8 @@ import DuplixCore
         menu.addItem(withTitle: "模型设置…", action: #selector(openSettings), keyEquivalent: ",")
         menu.addItem(withTitle: "本地评审查询…", action: #selector(openReviews), keyEquivalent: "")
         menu.addItem(withTitle: "运行历史…", action: #selector(openHistoryAction), keyEquivalent: "")
+        companionMenu = menu.addItem(withTitle: "断开 G2 本机连接", action: #selector(disconnectCompanion), keyEquivalent: "")
+        companionMenu?.isHidden = true
         menu.addItem(.separator())
         menu.addItem(withTitle: "退出 Duplix", action: #selector(quitAction), keyEquivalent: "q")
         menu.items.forEach { $0.target = self }
@@ -262,6 +296,7 @@ import DuplixCore
         setupStatusItem()
         setupGlobalHotKey()
         present(CommandLine.arguments.contains("--settings"))
+        offerCompanion()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -298,12 +333,14 @@ import DuplixCore
     }
 
     private func hidePanel() {
+        disconnectCompanion()
         model.clear()
         overlays.show(nil)
         panel.orderOut(nil)
     }
 
     @objc func reset() {
+        disconnectCompanion()
         reviewWindow?.close()
         model.clear()
         overlays.show(nil)
@@ -313,6 +350,7 @@ import DuplixCore
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        disconnectCompanion()
         reviews.close()
         teardownGlobalHotKey()
         inputMonitor.stop()

@@ -15,12 +15,37 @@ fn now() -> Result<i64> {
 
 /// The host receives a start signal only after the configured writer commits.
 pub struct Host {
+    selection: Option<(String, String)>,
     run: Run,
     store: Option<Store>,
 }
 impl Host {
+    /// A retry must verify the original association, including its lifetime.
+    pub fn lookup(path: &str, task: &str, original: &str) -> Result<duplix_shell::Journal> {
+        let journal = Store::read_only(path)?.lookup("local", task, Some(original), now()?)?;
+        if journal.run != original {
+            return Err("cannot verify");
+        }
+        Ok(journal)
+    }
+    pub fn adopt(
+        initial: Initial,
+        configuration: String,
+        journal: Option<String>,
+        full: bool,
+    ) -> Result<Self> {
+        let stamp = initial.binding.clone();
+        let mut host = Store::with_selection(&configuration, &stamp, true, || match journal {
+            Some(path) if path != configuration => Self::retain(initial, &path, full),
+            None if !full => Self::new(initial),
+            _ => Err("invalid retention"),
+        })?;
+        host.selection = Some((configuration, stamp));
+        Ok(host)
+    }
     pub fn new(initial: Initial) -> Result<Self> {
         Ok(Self {
+            selection: None,
             run: Run::memory(initial)?,
             store: None,
         })
@@ -29,6 +54,7 @@ impl Host {
         let mut store = Store::open(path)?;
         let run = store.create("local", initial, Mode::Journal)?;
         Ok(Self {
+            selection: None,
             run,
             store: Some(store),
         })
@@ -48,6 +74,7 @@ impl Host {
             },
         )?;
         Ok(Self {
+            selection: None,
             run,
             store: Some(store),
         })
@@ -55,6 +82,22 @@ impl Host {
     // The embedded desktop can reconstruct an unanswered first-turn question
     // without saving provider sessions, screen data or prior audio. Other
     // boundaries require context this adapter does not own and fail closed.
+    pub fn resume_selected(
+        configuration: String,
+        path: &str,
+        task: &str,
+        id: &str,
+        stamp: &str,
+    ) -> Result<Self> {
+        if path == configuration {
+            return Err("wrong store");
+        }
+        let mut host = Store::with_selection(&configuration, stamp, false, || {
+            Self::recover(path, task, id, stamp)
+        })?;
+        host.selection = Some((configuration, stamp.to_owned()));
+        Ok(host)
+    }
     pub fn recover(path: &str, task: &str, run_id: &str, binding: &str) -> Result<Self> {
         use duplix_types::Phase;
         let mut store = Store::open(path)?;
@@ -77,6 +120,7 @@ impl Host {
         }
         Ok(())})?;
         Ok(Self {
+            selection: None,
             run,
             store: Some(store),
         })
@@ -97,6 +141,16 @@ impl Host {
         Ok(reply)
     }
     pub fn command(&mut self, handle: u64, command: HostCommand) -> Result<Reply> {
+        if matches!(
+            command,
+            HostCommand::Dispatch { .. } | HostCommand::Claim { .. }
+        ) && let Some((path, stamp)) = self.selection.clone()
+        {
+            return Store::with_selection(&path, &stamp, false, || self.commit(handle, command));
+        }
+        self.commit(handle, command)
+    }
+    fn commit(&mut self, handle: u64, command: HostCommand) -> Result<Reply> {
         if let Some(store) = &mut self.store {
             store.update(&mut self.run, |shell| Self::apply(shell, handle, command))
         } else {

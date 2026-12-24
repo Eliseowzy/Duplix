@@ -3,7 +3,7 @@ set -euo pipefail
 src="$(cd "$(dirname "$0")" && pwd)"
 work="$(cd "$1" && pwd)"
 test -f "$work/probe-tree"
-for version in 85a4653 89c43b8; do
+for version in 85a4653 "$2"; do
     tree="$work/$version"
     bin="$(mktemp -d "$work/swift.XXXXXX")"
     cp -R "$tree/Sources" "$bin/"

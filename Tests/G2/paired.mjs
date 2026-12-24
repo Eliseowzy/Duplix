@@ -16,7 +16,7 @@ test('G2 and native operator share task, question and stop', async (t) => {
   }
   const send = (id, action, value = '') => ({
     id, version: 1, session: current.session, task: current.task,
-    run: current.run, cursor: current.cursor, action, value,
+    run: current.run, cursor: current.cursor, questionID: current.questionID, action, value,
   })
   await until((s) => s.kind === 'idle')
   const start = send('one', 'submit', '检查 GitHub 消息')
@@ -28,6 +28,8 @@ test('G2 and native operator share task, question and stop', async (t) => {
   assert.equal(await native.command({ ...start, value: 'wrong' }), 409)
   await until((s) => s.question)
   const answer = send('two', 'submit', 'Duplix')
+  assert.ok(answer.questionID)
+  assert.equal(await native.command({ ...answer, id: 'wrong-question', questionID: 'old' }), 409)
   assert.equal(await native.command(answer), 200)
   assert.equal(await native.command({ ...answer, id: 'late' }), 409)
   await until((s) => s.kind === 'list')

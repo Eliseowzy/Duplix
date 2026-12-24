@@ -5,16 +5,22 @@ import { createAgent } from './agent.mjs'
 import { createNative } from './native.mjs'
 import { randomUUID } from 'node:crypto'
 
-export const ticket = process.env.DUPLIX_SIMULATION === '1' ? randomUUID() : ''
+const desktop = process.env.DUPLIX_DESKTOP === '1'
+if (desktop && process.env.DUPLIX_SIMULATION === '1') throw Error('Choose exactly one host')
+export const ticket = desktop || process.env.DUPLIX_SIMULATION === '1' ? randomUUID() : ''
+let revoked = false
 const sockets = new Set()
 let frame
 function publish(state) {
+  if (revoked) return
+  revoked = !!state.revoked
   frame = 'data: ' + JSON.stringify(state) + '\n\n'
   for (const response of sockets) {
-    if (!response.write(frame)) response.destroy()
+    if (revoked) response.end(frame)
+    else if (!response.write(frame)) response.destroy()
   }
 }
-const native = ticket ? createNative(publish) : null
+const native = ticket ? createNative(publish, desktop) : null
 const act = native ? null : createAgent(publish)
 const assets = {
   '/': ['index.html', 'text/html'],
@@ -37,6 +43,7 @@ export const server = createServer(async (req, res) => {
     return fail(403)
   const path = req.url.split('?')[0]
   res.setHeader('Cache-Control', 'no-store')
+  if (revoked && (path === '/events' || path === '/action')) return fail(403)
   if (native && (path === '/events' || path === '/action') &&
       new URL(req.url, url).searchParams.get('ticket') !== ticket) return fail(403)
   if (req.method === 'GET' && path === '/events') {

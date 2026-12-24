@@ -14,8 +14,14 @@ public struct ConfigurationStore: Sendable {
             get throws { try JSONDecoder().decode(Profile.self, from: Data(model.utf8)) }
         }
     }
+    public struct ImportReceipt: Decodable {
+        public let source, activation, legacy_reference: String
+    }
     public struct View: Decodable {
+        public let import_receipt: ImportReceipt?
         public let generation: Int
+        public let selection: String?
+        public let authorized: [String: Binding]
         public let current, previous: Binding?
         public let disabled: Bool
         public let staged, retired: [String]
@@ -30,7 +36,7 @@ public struct ConfigurationStore: Sendable {
     }
     public func view() throws -> View {
         guard FileManager.default.fileExists(atPath: file.path) else {
-            return View(generation: 0, current: nil, previous: nil, disabled: false, staged: [], retired: [], imported_minutes: nil)
+            return View(import_receipt: nil, generation: 0, selection: nil, authorized: [:], current: nil, previous: nil, disabled: false, staged: [], retired: [], imported_minutes: nil)
         }
         return try request(["op": "view"])
     }
@@ -51,17 +57,18 @@ public struct ConfigurationStore: Sendable {
         }
     }
 
-    public func activate(_ profile: Profile, credential: String, base: Int, importedMinutes: Int? = nil) throws -> View {
+    public func activate(_ profile: Profile, credential: String, base: Int, importedMinutes: Int? = nil, legacyReference: String? = nil, requestID: UUID = UUID()) throws -> View {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let json = String(decoding: try encoder.encode(profile), as: UTF8.self)
-        var change: Object = ["op": "activate", "id": UUID().uuidString, "base": base,
+        var change: Object = ["op": "activate", "id": requestID.uuidString, "base": base,
                               "profile": json, "credential": credential]
         if let importedMinutes { change["imported_minutes"] = importedMinutes }
+        if let legacyReference { change["legacy_reference"] = legacyReference }
         return try request(change)
     }
-    public func rollback(_ binding: Binding, base: Int) throws -> View {
-        try request(["op": "rollback", "id": UUID().uuidString, "base": base, "target": binding.id])
+    public func rollback(_ binding: Binding, base: Int, requestID: UUID = UUID()) throws -> View {
+        try request(["op": "rollback", "id": requestID.uuidString, "base": base, "target": binding.id])
     }
     public func disable(credential: String) throws {
         _ = try request(["op": "disable", "credential": credential])

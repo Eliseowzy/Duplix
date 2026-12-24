@@ -241,3 +241,149 @@ fn timed_grant_is_checked_at_activation_and_not_spent_by_a_retry() {
     })
     .unwrap();
 }
+
+#[test]
+fn report_revisions_comparison_adoption_and_rollback_at_27_28_29() {
+    use duplix_protocol::ReviewChange::*;
+    use duplix_runtime::evaluation::review_rows;
+    let source = ["A", "B", "C", "D"].map(str::to_string).to_vec();
+    let mut db = Store::open(":memory:").unwrap();
+    db.transact(|r| {
+        for i in 0..27 {
+            let id = format!("before-{i}");
+            let mut p = proposal("C0", &id);
+            p.scope = "review".into();
+            p.base = i;
+            p.priority = 10;
+            p.binding.model = "local".into();
+            p.binding.credential_ref = "none".into();
+            p.binding.prompt = "review/C0".into();
+            p.binding.tools = "readonly-pr-v1".into();
+            r.evaluation.accept(&id, request("C0"), true)?;
+            r.evaluation.check(&id, checks(Some(true)))?;
+            r.propose(&id, p)?;
+            r.approve(&id, "local")?;
+            r.activate(&id)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let start = |db: &mut Store, run: &str| {
+        let selected = db
+            .transact(|r| Ok(r.resolve(&["review"])?.clone()))
+            .unwrap();
+        let initial = Initial {
+            task: format!("task-{run}"),
+            run: run.into(),
+            rules: 1,
+            binding: selected.id.clone(),
+            goal: "review".into(),
+            millis: 1000,
+            steps: 4,
+        };
+        db.create_bound("local", initial, Mode::Full, &["review"], &selected)
+            .unwrap()
+    };
+    let r3 = start(&mut db, "R3");
+    assert_eq!(r3.shell().state().revision(), 0);
+    let first = review_rows(false, source.clone(), source[..3].to_vec(), true).unwrap();
+    let fixed = review_rows(false, source.clone(), source.clone(), true).unwrap();
+    assert_eq!(
+        (first.matched, first.expected, fixed.matched, fixed.expected),
+        (3, 4, 4, 4)
+    );
+    db.transact(|r| {
+        for (id, version, product) in [("E18", 2, &fixed), ("E17", 1, &first)] {
+            let mut req = request("C0");
+            req.evidence = format!("R3/L1/D/{version}");
+            r.evaluation.accept(id, req, true)?;
+            let facts = source
+                .iter()
+                .map(|row| (row.clone(), Some(product.rows.contains(row))))
+                .collect();
+            let verdict = r.evaluation.check(
+                id,
+                Check {
+                    version: "K1".into(),
+                    facts,
+                },
+            )?;
+            assert_eq!(
+                verdict,
+                if version == 2 {
+                    Verdict::Pass(4)
+                } else {
+                    Verdict::Fail(3)
+                }
+            );
+        }
+        let preview = r.review_change(Prepare {
+            proposal: "P1".into(),
+            base: 27,
+            checklist: true,
+        })?;
+        assert_eq!(preview.comparison, Some((3, 4)));
+        assert_eq!(preview.generation, 27);
+        r.review_change(Prepare {
+            proposal: "stale".into(),
+            base: 27,
+            checklist: true,
+        })?;
+        Ok(())
+    })
+    .unwrap();
+    let mut before: Registry = db
+        .transact(|r| Ok(serde_json::from_slice(&serde_json::to_vec(r).unwrap()).unwrap()))
+        .unwrap();
+    before.evaluation.withdraw("comparison:P1/C1/2").unwrap();
+    assert!(
+        before
+            .review_change(Activate {
+                proposal: "P1".into(),
+                approval: "X".into()
+            })
+            .is_err()
+    );
+    let z1 = db
+        .transact(|r| {
+            r.review_change(Activate {
+                proposal: "P1".into(),
+                approval: "grant-1".into(),
+            })
+        })
+        .unwrap();
+    assert_eq!(z1.generation, 28);
+    assert_eq!(z1.report.as_deref(), Some("comparison:P1"));
+    let r4 = start(&mut db, "R4");
+    assert_eq!(r4.shell().state().initial().binding, "C1");
+    assert_eq!(r4.shell().state().revision(), 0);
+    db.transact(|r| {
+        r.evaluation.withdraw("comparison:P1/C0/2")?;
+        assert_eq!(r.status("P1"), Some(ProposalState::ReviewRequired(28)));
+        r.review_change(Prepare {
+            proposal: "rollback".into(),
+            base: 28,
+            checklist: false,
+        })?;
+        let z2 = r.review_change(Activate {
+            proposal: "rollback".into(),
+            approval: "grant-2".into(),
+        })?;
+        assert_eq!(z2.generation, 29);
+        assert_eq!(r.resolve(&["review"])?.id, "C0");
+        Ok(())
+    })
+    .unwrap();
+    assert!(
+        db.transact(|r| r.review_change(Activate {
+            proposal: "stale".into(),
+            approval: "too-late".into()
+        }))
+        .is_err()
+    );
+    assert_eq!(db.adoption("local", "R4").unwrap(), ("P1".into(), 28));
+    assert_eq!(
+        db.adoption("local", "R3").unwrap(),
+        ("before-26".into(), 27)
+    );
+}

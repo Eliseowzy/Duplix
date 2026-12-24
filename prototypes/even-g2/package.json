@@ -4,6 +4,7 @@
   "type": "module",
   "scripts": {
     "start": "node launch.mjs",
+    "desktop": "DUPLIX_DESKTOP=1 PORT=0 node launch.mjs",
     "dev": "node server.mjs",
     "test": "node --test"
   },

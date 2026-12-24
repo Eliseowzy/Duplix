@@ -41,6 +41,8 @@ pub struct Attempt {
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Journal {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adoption: Option<String>,
     pub task: String,
     pub run: String,
     pub attempts: BTreeMap<u64, Attempt>,
@@ -113,6 +115,10 @@ pub struct Commit {
 impl Shell {
     pub fn new(initial: Initial) -> Result<Self> {
         let journal = Journal {
+            adoption: initial
+                .binding
+                .starts_with("desktop/v1/")
+                .then(|| initial.binding.clone()),
             task: initial.task.clone(),
             run: initial.run.clone(),
             attempts: BTreeMap::new(),

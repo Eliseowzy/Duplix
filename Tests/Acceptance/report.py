@@ -31,7 +31,13 @@ if set(matrix) != expected:
 for marker in ["ALL LINT AND CONTRACT CHECKS PASSED.", "Replay UTC", "Replay Asia/Shanghai",
                "PASS before-open handoff", "PASS stale session", "PASS late recipient requests 1",
                "PASS retry recipient requests 2", "G2 saturated stop", "clock_discontinuities_and_duplicate_time",
-               "second_authorized_client_must_reconcile_before_new_run", "recordingAndInterpretationKeepTheOldBatchStopped() passed"]:
+               "second_authorized_client_must_reconcile_before_new_run",
+               "report_revisions_comparison_adoption_and_rollback_at_27_28_29",
+               "retryRequiresAnUnexpiredOriginalCommandAndSafeReceipt() passed",
+               "staleSettingsEditorCannotRebaseOntoAnotherApproval() passed",
+               "asyncCommitChecksInputBeforeAndAfterDispatch() passed",
+               "checklistApprovalAffectsOnlyNewReviewRuns() passed",
+               "guardedDesktopAdoptionSurvivesRollbackWithoutReusingOldGeneration() passed", "recordingAndInterpretationKeepTheOldBatchStopped() passed"]:
     if marker not in log:
         raise SystemExit(f"Missing local result {marker}")
 # Count each suite once. Exclude the offline replays, subprocesses and doc tests.
@@ -44,7 +50,7 @@ for part in groups[1:]:
 swift = sum(map(int, re.findall(r"Test run with (\d+) tests in \d+ suites passed", log)))
 node = sum(map(int, re.findall(r"^ℹ pass (\d+)", log, re.M)))
 candidate = re.search(r"代码为 `([a-f0-9]{40})`", doc)[1]
-if (rust, swift, node) != (62, 136, 9) or log.count("ALL LINT AND CONTRACT CHECKS PASSED.") != 1:
+if (rust, swift, node) != (63, 141, 9) or log.count("ALL LINT AND CONTRACT CHECKS PASSED.") != 1:
     raise SystemExit(f"Incomplete or unexpected frozen suite results {rust}, {swift}, {node}")
 checked = []
 if args.evidence:
@@ -52,7 +58,9 @@ if args.evidence:
     checks = {
         "bundles.log": [f"Duplix-embedded-{candidate[:7]}-universal strict signature",
                         "Duplix-baseline-85a4653-universal strict signature",
-                        "arm64 runtime PASS", "x86_64 runtime PASS", "unchanged database"],
+                        "arm64 runtime PASS", "x86_64 runtime PASS", "unchanged database",
+                        "PASS original command lookup, rejected wrong command",
+                        "PASS packaged companion, no approval no work"],
         "demo.log": ["G2 submission", "changed target, zero virtual writes", "PASS paired Mac and G2"],
         "increment.log": ["PASS archive change relink"],
         "pressure.log": ["G2 full visible", "G2 full accepted", "G2 full clean", "ℹ pass 1", "ℹ fail 0"],

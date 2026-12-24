@@ -2,11 +2,12 @@ import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 
-// The inherited pipe is private to this session. Only the synthetic host is
-// supported here. No request can select an executable or enable desktop I/O.
-export function createNative(publish) {
-  const executable = fileURLToPath(new URL('../../.build/g2-host', import.meta.url))
-  const child = spawn(executable, [], { stdio: ['pipe', 'pipe', 'inherit'] })
+// Only the local launcher selects the build. No web request can enable the
+// desktop. The packaged host separately asks for consent on the Mac.
+export function createNative(publish, desktop = false) {
+  const path = desktop ? '../../.build/app/Duplix.app/Contents/MacOS/Duplix' : '../../.build/g2-host'
+  const executable = fileURLToPath(new URL(path, import.meta.url))
+  const child = spawn(executable, desktop ? ['--companion-stdio'] : [], { stdio: ['pipe', 'pipe', 'inherit'] })
   const pending = new Map()
   let cursor = 0
   let closed = false
@@ -16,7 +17,7 @@ export function createNative(publish) {
     child.stdin.end()
     for (const resolve of pending.values()) resolve(503)
     pending.clear()
-    publish({ kind: 'notice', title: '已断开', text: '请重新启动模拟器', hints: [] })
+    publish({ revoked: true, kind: 'notice', title: '已断开', text: '请重新启动模拟器', hints: [] })
   }
   child.once('error', close)
   child.once('exit', close)
@@ -24,7 +25,8 @@ export function createNative(publish) {
   createInterface({ input: child.stdout }).on('line', (line) => {
     if (closed) return
     try {
-      const { state, id, accepted } = JSON.parse(line)
+      const { state, id, accepted, revoked } = JSON.parse(line)
+      if (revoked) return close()
       if (state.cursor > cursor) {
         cursor = state.cursor
         publish(state)

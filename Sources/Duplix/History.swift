@@ -211,6 +211,17 @@ private final class RunWriter: @unchecked Sendable {
 
 /// This store is separate from optional user history and its seven-day pruning.
 struct ActionLogs {
+    struct Reference {
+        let file: URL
+        let run: UUID
+
+        @MainActor func verify(task: UUID) throws {
+            guard let receipt = try? EmbeddedRun.inspect(task: task, journal: file, original: run),
+                  receipt.run == run.uuidString, !receipt.unsafe else {
+                throw Failure.stalled("无法核实上次执行，已停止重试")
+            }
+        }
+    }
     static let local = ActionLogs(root: URL.applicationSupportDirectory.appending(path: "Duplix/ActionLogs-v1"))
     static let recovery = ActionLogs(root: URL.applicationSupportDirectory.appending(path: "Duplix/Recovery-v1"))
     let root: URL
@@ -231,7 +242,7 @@ struct ActionLogs {
     }
 
     /// Completed and unprovable records cannot become fresh tasks.
-    @MainActor func resume(binding: String, now: Date = Date()) throws -> (UUID, UUID, EmbeddedRun) {
+    @MainActor func resume(binding: String, now: Date = Date(), configuration: ConfigurationStore? = nil, compatible: Set<String> = []) throws -> (UUID, UUID, EmbeddedRun) {
         try finishErase()
         let files = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: [.creationDateKey])
         let candidates = try files.filter { $0.pathExtension == "sqlite" }.map {
@@ -240,7 +251,10 @@ struct ActionLogs {
         for (url, created) in candidates where (0..<86400).contains(now.timeIntervalSince(created)) {
             let ids = url.deletingPathExtension().lastPathComponent.split(separator: "_")
             guard ids.count == 2, let task = UUID(uuidString: String(ids[0])), let run = UUID(uuidString: String(ids[1])),
-                  let restored = try? EmbeddedRun(recovering: url, task: task, run: run, binding: binding),
+                  let record = try? EmbeddedRun.inspect(task: task, journal: url), record.run == run.uuidString else { continue }
+            let adopted = record.adoption ?? binding
+            guard (adopted == binding || compatible.contains(adopted)),
+                  let restored = try? EmbeddedRun(recovering: url, task: task, run: run, binding: adopted, configuration: configuration),
                   restored.restored?.question != nil else { continue }
             return (task, run, restored)
         }

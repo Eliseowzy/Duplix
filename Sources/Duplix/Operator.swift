@@ -151,6 +151,7 @@ enum Input {
     private func begin(_ input: Input) async throws -> Shot {
         let left = try remaining()
         let error: Failure = left < setupTimeout ? .limit : .timeout("连接超时，请检查网络、代理或 API Key 设置。")
+        try authorize()
         try await conversation.awaiting(min(left, setupTimeout), onTimeout: error) {
             try await conversation.setup(Self.instructions, tools: Self.tools)
         }
@@ -186,6 +187,9 @@ enum Input {
     var journal: URL?
     var runID = UUID()
     var recoverable = false
+    var previous: ActionLogs.Reference?
+    var didCreate: (() -> Void)?
+    var selection: (store: ConfigurationStore, stamp: String)?
     var recovery: (UUID, EmbeddedRun)?
     var authorize: () throws -> Void = {}
     static func binding(_ profile: Profile) throws -> String {
@@ -223,9 +227,6 @@ enum Input {
         pause()
         endScope()
         eyes.cleanup()
-        if let runtime, runtime.phase != "terminal", runtime.phase != "cleaning" {
-            _ = try? runtime.fact(["kind": "cancel"])
-        }
     }
 
     func run(_ input: Input) async throws -> Outcome {
@@ -252,20 +253,33 @@ enum Input {
         case .audio: hasAudio = true; goal = "voice-" + runID.uuidString
         }
         try authorize()
+        try previous?.verify(task: taskID)
         let run: EmbeddedRun
         if let recovery {
             runID = recovery.0
             run = recovery.1
+        } else if let selection {
+            run = try await EmbeddedRun.open(task: taskID, run: runID, goal: goal, binding: selection.stamp, seconds: seconds,
+                                  journal: journal, recoverable: recoverable, configuration: selection.store)
         } else {
-            run = try EmbeddedRun(task: taskID, run: runID, goal: goal, binding: Self.binding(conversation.wire.profile),
+            run = try await EmbeddedRun.open(task: taskID, run: runID, goal: goal, binding: Self.binding(conversation.wire.profile),
                                   seconds: seconds, journal: journal, recoverable: recoverable)
         }
         runtime = run
+        didCreate?()
         if let recordingID { try run.block(recordingID) }
-        defer {
+        do {
+            try check()
+            return try await advance(input, goal: goal, run: run)
+        } catch {
             cleanup()
-            if run.phase == "cleaning" { _ = try? run.fact(["kind": "cleaned"]) }
+            if run.phase != "terminal", run.phase != "cleaning" { _ = try? await run.record(["kind": "cancel"]) }
+            if run.phase == "cleaning" { _ = try? await run.record(["kind": "cleaned"]) }
+            throw error
         }
+    }
+
+    private func advance(_ input: Input, goal: String, run: EmbeddedRun) async throws -> Outcome {
         var work: [EmbeddedRun.Work]
         var shot: Shot
         var reattach: String?
@@ -277,10 +291,11 @@ enum Input {
             // Wait for a fresh answer before sending any material to the new session.
             shot = Shot(jpeg: Data(), frame: .zero)
         } else {
-            work = try run.fact(["kind": "start"])
+            work = try await run.record(["kind": "start"])
             shot = try await begin(input)
         }
         while !work.isEmpty {
+            try Task.checkCancellation()
             let item = work.removeFirst()
             switch item.kind {
             case "model":
@@ -312,7 +327,7 @@ enum Input {
                     try check()
                     pause()
                     guard reconnect != nil, !hasAudio, !context.isEmpty, output.isEmpty, recordingID == nil,
-                          let retry = try? run.fact(["kind": "reconnect"]) else {
+                          let retry = try? await run.record(["kind": "reconnect"]) else {
                         throw Failure.stalled("连接已断开，无法核实完整上下文，请先检查任务结果")
                     }
                     disconnected = true
@@ -355,7 +370,7 @@ enum Input {
                 } else if item.settle == true { try await eyes.settle() }
                 if item.inspection != true { shot = try await capture() }
                 else { shot = shot.withTable(eyes.tableID) }
-                work += try run.fact(["kind": "observed", "before": observation(previous), "after": observation(shot)])
+                work += try await run.record(["kind": "observed", "before": observation(previous), "after": observation(shot)])
             case "reply":
                 try check()
                 guard let last = results.indices.last else { throw Failure.protocolError }
@@ -381,10 +396,10 @@ enum Input {
                 guard let turns = item.turns, !turns.isEmpty else { throw Failure.protocolError }
                 let verified = await confirm("请在目标应用核实之前的 \(turns.count) 次敏感操作已达到预期结果。确认后仅结束任务，不会再次执行。")
                 try Task.checkCancellation()
-                work += try run.fact(["kind": "verified", "confirmed": verified])
+                work += try await run.record(["kind": "verified", "confirmed": verified])
             case "cleanup":
                 cleanup()
-                work += try run.fact(["kind": "cleaned"])
+                work += try await run.record(["kind": "cleaned"])
             case "complete":
                 try Task.checkCancellation()
                 guard let outcome = item.outcome else { throw Failure.protocolError }
@@ -428,7 +443,7 @@ enum Input {
                     guard received.count <= 256 else { throw Failure.protocolError }
                     buffered = received
                 } catch Failure.retryable(let status) {
-                    do { return try run.fact(["kind": "retry_model", "status": status]) }
+                    do { return try await run.record(["kind": "retry_model", "status": status]) }
                     catch { throw Failure.server(ServiceIssue(code: nil, status: status)) }
                 }
             }
@@ -451,7 +466,7 @@ enum Input {
                 calls = batch
                 results = []
                 let proposals: [Object] = batch.map { ["id": $0.id, "name": $0.name, "arguments": $0.arguments] }
-                return try run.fact(["kind": "tools", "calls": proposals, "superseded": speech != nil])
+                return try await run.record(["kind": "tools", "calls": proposals, "superseded": speech != nil])
             case .end:
                 buffered.removeAll()
                 pause()
@@ -459,7 +474,7 @@ enum Input {
                     try check()
                     try await Task.sleep(for: .milliseconds(25))
                 }
-                return try run.fact(["kind": "end", "output": output, "speech": speech != nil])
+                return try await run.record(["kind": "end", "output": output, "speech": speech != nil])
             default: break
             }
         }
@@ -493,7 +508,7 @@ enum Input {
                     if inputFailed || recordingID != nil || speech != nil {
                         throw DeferredAction(reason: "User input pending. Reconsider the batch.")
                     }
-                    return try run.fact(["kind": "reviewed", "required": approval != nil])
+                    return try await run.record(["kind": "reviewed", "required": approval != nil])
                 }
             } else if item.kind == "confirm" {
                 guard let approval else { throw Failure.protocolError }
@@ -505,14 +520,15 @@ enum Input {
                     }
                     if inputFailed || recordingID != nil || speech != nil { throw DeferredAction(reason: "User input pending.") }
                 }
-                return try run.fact(["kind": "decision", "approved": accepted])
+                return try await run.record(["kind": "decision", "approved": accepted])
             } else {
                 guard item.action == action, item.reviewed == (approval != nil) else { throw Failure.protocolError }
-                try check()
-                guard !inputFailed, recordingID == nil, speech == nil else { throw Failure.interrupted }
-                try authorize()
-                if hands is Desktop { try DesktopLease.checkPeers() }
-                attempt = try run.startAttempt()
+                attempt = try await run.beginAttempt {
+                    try check()
+                    guard recordingID == nil, speech == nil, interruption.isActiveActionValid() else { throw Failure.interrupted }
+                    try authorize()
+                    if hands is Desktop { try DesktopLease.checkPeers() }
+                }
                 progress(run.steps + 1, Self.describe(action))
                 if approval != nil { status = "reviewed" }
                 if case .inspectUI(let query) = action {
@@ -525,7 +541,7 @@ enum Input {
             // A refusal or takeover after posting input cannot prove non-execution.
             if let desktop = hands as? Desktop {
                 hands.releaseAll()
-                _ = try? run.fact(["kind": "result", "status": status, "message": "partial input",
+                _ = try? await run.record(["kind": "result", "status": status, "message": "partial input",
                                    "impact": desktop.partialImpact], attempt: attempt)
             }
             throw failure
@@ -539,6 +555,6 @@ enum Input {
         }
         endScope()
         history?.result(receipt.message, point: receipt.point)
-        return try run.fact(["kind": "result", "status": status, "message": receipt.message], attempt: attempt)
+        return try await run.record(["kind": "result", "status": status, "message": receipt.message], attempt: attempt)
     }
 }

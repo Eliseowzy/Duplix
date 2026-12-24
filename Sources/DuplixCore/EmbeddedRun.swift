@@ -46,6 +46,7 @@ import Foundation
         let restored: Restored?
     }
     private let handle: Int
+    public let binding: String
     private var snapshot: Reply
     private var started = Set<Int>()
     private var timestamp = ContinuousClock.now
@@ -53,7 +54,7 @@ import Foundation
     public var steps: Int { snapshot.steps }
     public var revision: Int { snapshot.revision }
     public var phase: String { snapshot.phase }
-    public var unsafeToRepeat: Bool { snapshot.unsafeToRepeat }
+    public var unsafeToRepeat: Bool { dispatching || blocked || snapshot.unsafeToRepeat }
     public var remaining: Duration {
         let waiting = ["asking", "confirming", "verifying", "cleaning"].contains(snapshot.phase)
         return .milliseconds(snapshot.millis) - remainder - (waiting ? .zero : timestamp.duration(to: .now))
@@ -61,12 +62,27 @@ import Foundation
 
     private static func send(_ request: Object) throws -> Reply {
         guard let data = Rust.request(["op": "runtime", "request": request]) else { throw Invalid.rejected }
+        return try decode(data)
+    }
+
+    private static func decode(_ data: Data) throws -> Reply {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         return try decoder.decode(Reply.self, from: data)
     }
 
-    public init(task: UUID, run: UUID, goal: String, binding: String, seconds: Int, journal: URL? = nil, recoverable: Bool = false) throws {
+    // Only an owned envelope crosses the actor boundary. No SQLite operation
+    // retains a Swift pointer or needs a callback on the main actor.
+    private static func background(_ request: Object) async throws -> Reply {
+        let envelope: Object = ["op": "runtime", "request": request]
+        guard JSONSerialization.isValidJSONObject(envelope) else { throw Invalid.rejected }
+        let bytes = try JSONSerialization.data(withJSONObject: envelope, options: [.withoutEscapingSlashes])
+        let result = await Task.detached(priority: .userInitiated) { Rust.request(bytes) }.value
+        guard let result else { throw Invalid.rejected }
+        return try decode(result)
+    }
+
+    private static func creation(task: UUID, run: UUID, goal: String, binding: String, seconds: Int, journal: URL? = nil, recoverable: Bool = false, configuration: ConfigurationStore? = nil) throws -> Object {
         guard (1...86400).contains(seconds) else { throw Invalid.rejected }
         let initial: Object = ["rules": 1, "run": run.uuidString, "task": task.uuidString, "goal": goal,
                                "binding": binding, "millis": seconds * 1000, "steps": TaskBudget.maxSteps]
@@ -74,14 +90,36 @@ import Foundation
         if let journal {
             request = ["op": "retain", "version": 1, "initial": initial, "path": journal.path, "full": recoverable]
         } else if recoverable { throw Invalid.rejected }
-        let reply = try Self.send(request)
+        if let configuration {
+            request = ["op": "adopt", "version": 1, "initial": initial, "configuration": configuration.file.path, "full": recoverable]
+            if let journal { request["journal"] = journal.path }
+        }
+        return request
+    }
+
+    public static func open(task: UUID, run: UUID, goal: String, binding: String, seconds: Int, journal: URL? = nil, recoverable: Bool = false, configuration: ConfigurationStore? = nil) async throws -> EmbeddedRun {
+        let request = try creation(task: task, run: run, goal: goal, binding: binding, seconds: seconds, journal: journal, recoverable: recoverable, configuration: configuration)
+        let reply = try await background(request)
+        return EmbeddedRun(binding: binding, reply: reply)
+    }
+
+    public convenience init(task: UUID, run: UUID, goal: String, binding: String, seconds: Int, journal: URL? = nil, recoverable: Bool = false, configuration: ConfigurationStore? = nil) throws {
+        let request = try Self.creation(task: task, run: run, goal: goal, binding: binding, seconds: seconds, journal: journal, recoverable: recoverable, configuration: configuration)
+        try self.init(binding: binding, reply: Self.send(request))
+    }
+
+    private init(binding: String, reply: Reply) {
+        self.binding = binding
         handle = reply.handle
         snapshot = reply
     }
 
-    public init(recovering journal: URL, task: UUID, run: UUID, binding: String) throws {
-        let reply = try Self.send(["op": "recover", "version": 1, "task": task.uuidString,
-                                   "run": run.uuidString, "path": journal.path, "binding": binding])
+    public init(recovering journal: URL, task: UUID, run: UUID, binding: String, configuration: ConfigurationStore? = nil) throws {
+        self.binding = binding
+        var request: Object = ["op": "recover", "version": 1, "task": task.uuidString,
+                               "run": run.uuidString, "path": journal.path, "binding": binding]
+        if let configuration { request["configuration"] = configuration.file.path }
+        let reply = try Self.send(request)
         handle = reply.handle
         snapshot = reply
     }
@@ -93,14 +131,16 @@ import Foundation
             public let reviewed, write: Bool
             public let impact: [String: Int]?
         }
+        public let adoption: String?
         public let details: [Detail]
         public let run: String
         public let attempts: Int
         public let unsafe: Bool
     }
 
-    public static func inspect(task: UUID, journal: URL) throws -> Inspection {
-        let request: Object = ["op": "inspect", "version": 1, "journal": journal.path, "task": task.uuidString]
+    public static func inspect(task: UUID, journal: URL, original: UUID? = nil) throws -> Inspection {
+        var request: Object = ["op": "inspect", "version": 1, "journal": journal.path, "task": task.uuidString]
+        if let original { request["original"] = original.uuidString }
         guard let data = Rust.request(["op": "runtime", "request": request]) else { throw Invalid.rejected }
         return try JSONDecoder().decode(Inspection.self, from: data)
     }
@@ -109,11 +149,46 @@ import Foundation
         _ = Rust.request(["op": "runtime", "request": ["op": "close", "version": 1, "handle": handle] as Object])
     }
 
+    private var writing = false
+    private var pendingControls: [Object] = []
+    private var blocked = false
+    private var dispatching = false
+
     private func command(_ object: Object) throws {
+        guard !writing, !blocked else { throw Invalid.rejected }
         snapshot = try Self.send(["op": "host", "version": 1, "handle": handle, "command": object])
     }
 
-    @discardableResult public func fact(_ event: Object, attempt: Int? = nil) throws -> [Work] {
+    // During a commit the desktop input gate has already closed synchronously.
+    // Drain all control edges before exposing work, without waiting on the UI.
+    private func control(_ object: Object) throws {
+        if !writing { try command(object); return }
+        guard pendingControls.count < 16 else { blocked = true; throw Invalid.rejected }
+        pendingControls.append(object)
+    }
+
+    private func commit(_ object: Object) async throws -> [Work] {
+        guard !writing, !blocked else { throw Invalid.rejected }
+        writing = true
+        defer { writing = false }
+        func send(_ body: Object) async throws -> Reply {
+            try await Self.background(["op": "host", "version": 1, "handle": handle, "command": body])
+        }
+        do {
+            snapshot = try await send(object)
+            let effects = snapshot.effects
+            while !pendingControls.isEmpty {
+                snapshot = try await send(pendingControls.removeFirst())
+            }
+            guard !blocked else { throw Invalid.rejected }
+            return effects
+        } catch {
+            if !pendingControls.isEmpty { blocked = true }
+            throw error
+        }
+    }
+
+    private func prepare(_ event: Object, attempt: Int?) -> (Object, ContinuousClock.Instant, Duration) {
         let now = ContinuousClock.now
         let waiting = ["asking", "confirming", "verifying", "cleaning"].contains(phase)
         let delta = (waiting ? Duration.zero : timestamp.duration(to: now)) + remainder
@@ -122,10 +197,39 @@ import Foundation
         var request: Object = ["op": "fact", "id": UUID().uuidString, "parent": revision,
                                "elapsed_ms": millis, "event": event]
         if let attempt { request["attempt"] = attempt }
+        return (request, now, delta - .milliseconds(millis))
+    }
+
+    @discardableResult public func record(_ event: Object, attempt: Int? = nil) async throws -> [Work] {
+        let (request, now, fraction) = prepare(event, attempt: attempt)
+        let effects = try await commit(request)
+        timestamp = now
+        remainder = fraction
+        return effects
+    }
+
+    @discardableResult public func fact(_ event: Object, attempt: Int? = nil) throws -> [Work] {
+        let (request, now, fraction) = prepare(event, attempt: attempt)
         try command(request)
         timestamp = now
-        remainder = delta - .milliseconds(millis)
+        remainder = fraction
         return snapshot.effects
+    }
+
+    public func beginAttempt(validate: () throws -> Void) async throws -> Int {
+        let id = revision
+        guard !dispatching, !started.contains(id), remaining > .zero else { throw Invalid.rejected }
+        try validate()
+        _ = try await commit(["op": "claim", "revision": id])
+        try validate()
+        guard remaining > .zero, id == revision else { throw Invalid.rejected }
+        dispatching = true
+        defer { dispatching = false }
+        do { _ = try await commit(["op": "dispatch", "revision": id]) }
+        catch { blocked = true; throw error }
+        guard started.insert(id).inserted else { throw Invalid.rejected }
+        try validate()
+        return id
     }
 
     public func startAttempt() throws -> Int {
@@ -138,7 +242,7 @@ import Foundation
         return id
     }
 
-    public func revoke() throws { try command(["op": "revoke"]) }
-    public func block(_ id: UUID) throws { try command(["op": "block", "id": id.uuidString]) }
-    public func release(_ id: UUID) throws { try command(["op": "release", "id": id.uuidString]) }
+    public func revoke() throws { try control(["op": "revoke"]) }
+    public func block(_ id: UUID) throws { try control(["op": "block", "id": id.uuidString]) }
+    public func release(_ id: UUID) throws { try control(["op": "release", "id": id.uuidString]) }
 }

@@ -146,6 +146,38 @@ impl Store {
         }
         self.create_inner(owner, initial, mode, Some(retention), None)
     }
+    /// Lock the configuration writer through revision zero (or dispatch).
+    /// The opt-in run database commits the adoption in its own journal. No
+    /// task data is written to configuration storage in any retention mode.
+    pub(crate) fn with_selection<T>(
+        path: &str,
+        stamp: &str,
+        current: bool,
+        body: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let mut db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .map_err(io)?;
+        db.busy_timeout(std::time::Duration::ZERO).map_err(io)?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(io)?;
+        let format: i64 = tx
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .map_err(io)?;
+        if format != 1 {
+            return Err("unsupported configuration");
+        }
+        let bytes: Vec<u8> = tx
+            .query_row("SELECT body FROM governance WHERE id=1", [], |r| r.get(0))
+            .map_err(io)?;
+        let registry: Registry = serde_json::from_slice(&bytes).map_err(io)?;
+        if !registry.allows(stamp, current) {
+            return Err("configuration invalidated");
+        }
+        let result = body()?;
+        tx.commit().map_err(io)?;
+        Ok(result)
+    }
     /// Revision zero and the adoption decision share a SQLite write lock.
     /// A concurrent change invalidates the prepared binding instead of mixing versions.
     pub fn create_bound(

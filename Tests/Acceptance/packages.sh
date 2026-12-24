@@ -29,6 +29,7 @@ for cpu in arm64 x86_64; do
     /usr/bin/arch "-$cpu" "$bin" --runtime-self-test
     echo "$cpu runtime PASS"
 done
+node Tests/Acceptance/companion.mjs "$bin"
 mkdir "$work/probe"
 "$4" --recovery-probe ask "$work/probe" && exit 1 || test "$?" = 73
 task=1434EFCB-32CC-4011-8910-D1229B275CBF
@@ -40,6 +41,11 @@ python3 - "$work/inspection.json" "$run" <<'PY'
 import json,sys
 assert json.load(open(sys.argv[1])) == {"run":sys.argv[2],"attempts":0,"unsafe":False,"details":[]}
 PY
+"$bin" --lookup-log "$task" "$run" "$journal" >"$work/linked.json"
+cmp "$work/inspection.json" "$work/linked.json"
+if "$bin" --lookup-log "$task" "$task" "$journal" >"$work/unlinked"; then exit 1; else test "$?" = 1; fi
+test ! -s "$work/unlinked"
+echo "PASS original command lookup, rejected wrong command"
 if "$bin" --inspect-log "$run" "$journal" >"$work/rejected"; then exit 1; else test "$?" = 1; fi
 test ! -s "$work/rejected"
 cmp "$journal" "$work/before"

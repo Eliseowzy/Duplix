@@ -14,7 +14,24 @@ import DuplixCore
             if config { status = "" }
         }
     }
-    @Published var config = false
+    var editingGeneration: Int?
+    @Published var config = false {
+        didSet {
+            guard oldValue != config, desktop != nil else { return }
+            editingGeneration = nil
+            guard config else { return }
+            do {
+                let source = try Source.read(.standard, store: .local)
+                profile = source.profile
+                editingGeneration = source.generation
+            } catch {
+                if let view = try? ConfigurationStore.local.view(), view.generation == 0 {
+                    editingGeneration = 0
+                    status = "旧配置损坏，请手动重新填写并保存。不会沿用旧授权。"
+                } else { status = "无法读取当前配置，已暂停保存" }
+            }
+        }
+    }
     @Published var secret = "" { didSet { if config { status = "" } } }
     @Published var minutes = 10 {
         didSet { if desktop != nil { UserDefaults.standard.set(minutes, forKey: "duplix.minutes.v1") } }
@@ -45,10 +62,13 @@ import DuplixCore
     }
     @Published var elapsed = 0
     private var startedAt: Date?
+    var onRevokeConsent: (() -> Void)?
+    private var priorLog: ActionLogs.Reference?
     private var retryGoal: (task: UUID, text: String)?
     private(set) var taskID = UUID()
     private(set) var executionID = UUID()
-    private(set) var closing: UUID?
+    @Published private(set) var closing: UUID?
+    private(set) var questionID: UUID?
     struct ResultItem {
         let id = UUID()
         let text: String
@@ -143,7 +163,7 @@ import DuplixCore
             do {
                 let source = try Source.read(.standard, store: .local)
                 let selected = UserDefaults.standard.object(forKey: "duplix.minutes.v1") as? Int ??
-                    source.legacyMinutes ?? 10
+                    source.importedMinutes ?? source.legacyMinutes ?? 10
                 minutes = [5, 10, 20].contains(selected) ? selected : 10
                 if source.legacyMinutes != nil {
                     status = "已读取 0.4.0 设置，请重新核对密钥并保存，旧授权不会自动沿用"
@@ -203,6 +223,7 @@ import DuplixCore
         interrupt("")
         draft = ""
         question = ""
+        priorLog = nil
         retryGoal = nil
         answer = ""
         secret = ""
@@ -253,6 +274,7 @@ import DuplixCore
         continuous = false
         speaker.stopSpeaking(at: .immediate)
         let waiting = reply
+        questionID = nil
         reply = nil
         let decision = approval
         approval = nil
@@ -279,6 +301,8 @@ import DuplixCore
 
     func retry() {
         guard canRetry, let retryGoal else { return }
+        do { try priorLog?.verify(task: retryGoal.task) }
+        catch { status = "无法核实上次执行，已停止重试"; return }
         start(.text(retryGoal.text), task: retryGoal.task)
     }
 
@@ -298,6 +322,7 @@ import DuplixCore
     func answerPrompt(_ text: String) {
         guard !awaitingLocalApproval else { return }
         let waiting = reply
+        questionID = nil
         reply = nil
         prompt = ""
         yieldFocus?()
@@ -338,6 +363,7 @@ import DuplixCore
     }
 
     func revokeConsent() {
+        onRevokeConsent?()
         consentStore.removeObject(forKey: Self.consentKey)
         consentStore.removeObject(forKey: "duplix.approvedRecipient.v2")
         consentStore.removeObject(forKey: "duplix.consent")
@@ -354,7 +380,11 @@ import DuplixCore
             guard !settings.disabled, try settings.current?.profile == profile else { throw Failure.key }
             _ = try Vault.secret(for: profile)
             let lease = try DesktopLease()
-            let (task, id, run) = try ActionLogs.recovery.resume(binding: Operator.binding(profile))
+            guard let selected = settings.selection else { throw Failure.key }
+            let compatible = Set(settings.authorized.compactMap { key, value in
+                (try? value.profile) == profile ? key : nil
+            })
+            let (task, id, run) = try ActionLogs.recovery.resume(binding: selected, configuration: .local, compatible: compatible)
             withExtendedLifetime(lease) {}
             guard let goal = run.restored?.goal else { throw Failure.protocolError }
             config = false
@@ -370,6 +400,7 @@ import DuplixCore
         }
         let auto = continuous
         interrupt("")
+        if taskID != task { priorLog = nil }
         taskID = task
         executionID = recovery?.0 ?? UUID()
         resultItems = []
@@ -429,9 +460,11 @@ import DuplixCore
                     assistant.interrupt("接收方或授权已变更，请重新提交任务")
                     return
                 }
+                var stamp: String?
                 if assistant.desktop != nil {
                     let settings = try ConfigurationStore.local.view()
-                    guard let selected = settings.current, !settings.disabled,
+                    stamp = recovery?.1.binding ?? settings.selection
+                    guard let stamp, let selected = settings.authorized[stamp],
                           try selected.profile == approvedProfile,
                           try selected.credential_ref == Vault.account(approvedProfile) else {
                         throw Failure.stalled("模型配置或凭据已变更，请重新核对设置")
@@ -450,14 +483,13 @@ import DuplixCore
                     assistant.connection = fresh
                     return fresh
                 }
-                if assistant.desktop != nil {
+                if let stamp {
+                    op.selection = (.local, stamp)
                     op.authorize = { [weak assistant] in
                         guard let assistant, assistant.epoch == id, assistant.hasConsent else { throw Failure.interrupted }
                         let view = try ConfigurationStore.local.view()
-                        guard !view.disabled else { throw Failure.key }
-                        if let binding = view.current {
-                            guard try binding.profile == approvedProfile else { throw Failure.stalled("模型绑定已变化，请重新核实") }
-                        } else if approvedProfile.credentialID != nil { throw Failure.key }
+                        guard let binding = view.authorized[stamp], try binding.profile == approvedProfile,
+                              try binding.credential_ref == Vault.account(approvedProfile) else { throw Failure.key }
                     }
                 }
                 if let recovery { op.recovery = recovery }
@@ -466,6 +498,11 @@ import DuplixCore
                     op.journal = try ActionLogs.recovery.prepare(task: task, run: op.runID)
                 } else if logActions {
                     op.journal = try ActionLogs.local.prepare(task: task, run: op.runID)
+                }
+                op.previous = assistant.priorLog
+                op.didCreate = { [weak assistant, weak op] in
+                    guard let assistant, assistant.epoch == id, let op else { return }
+                    assistant.priorLog = op.journal.map { ActionLogs.Reference(file: $0, run: op.runID) }
                 }
                 op.history = assistant.history
                 assistant.activeOperator = op
@@ -491,6 +528,7 @@ import DuplixCore
     private func ask(_ question: String) async -> String? {
         showPointer?(nil)
         desktop?.restoreParkedCursor()
+        questionID = UUID()
         prompt = question
         return await withCheckedContinuation { reply = $0 }
     }

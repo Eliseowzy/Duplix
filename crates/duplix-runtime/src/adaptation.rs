@@ -36,12 +36,20 @@ pub struct Proposal {
     pub report: String,
     pub base: u64,
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportReceipt {
+    source: String,
+    activation: String,
+    legacy_reference: String,
+}
 #[derive(Default, Serialize, Deserialize)]
 pub struct Registry {
     pub evaluation: Evaluation,
     generation: u64,
     #[serde(default)]
     imported_minutes: Option<u32>,
+    #[serde(default)]
+    import_receipt: Option<ImportReceipt>,
     proposals: BTreeMap<String, Proposal>,
     grants: BTreeMap<String, String>,
     #[serde(default)]
@@ -216,6 +224,8 @@ use duplix_protocol::Settings;
 
 #[derive(Serialize)]
 pub struct View {
+    pub selection: Option<String>,
+    pub authorized: BTreeMap<String, Binding>,
     pub generation: u64,
     pub current: Option<Binding>,
     pub previous: Option<Binding>,
@@ -223,8 +233,39 @@ pub struct View {
     pub staged: Vec<String>,
     pub retired: Vec<String>,
     pub imported_minutes: Option<u32>,
+    pub import_receipt: Option<ImportReceipt>,
 }
 impl Registry {
+    fn stamp(&self, id: &str) -> Option<String> {
+        let proposal = self.proposals.get(id)?;
+        let generation = self.history.get(id)?;
+        if proposal.scope != "desktop"
+            || !proposal.binding.complete()
+            || !matches!(self.status(id), Some(ProposalState::Activated(_)))
+        {
+            return None;
+        }
+        Some(format!(
+            "desktop/v1/{generation}/{id}/{}",
+            proposal.binding.id
+        ))
+    }
+    pub(crate) fn allows(&self, stamp: &str, current: bool) -> bool {
+        if stamp.starts_with("review/v1/") {
+            return self.review_view(None).stamp.as_deref() == Some(stamp);
+        }
+        if current {
+            self.active
+                .get("desktop")
+                .and_then(|id| self.stamp(id))
+                .as_deref()
+                == Some(stamp)
+        } else {
+            self.history
+                .keys()
+                .any(|id| self.stamp(id).as_deref() == Some(stamp))
+        }
+    }
     fn view(&self) -> View {
         let current = self
             .active
@@ -244,10 +285,17 @@ impl Registry {
             .max_by_key(|(v, _)| *v)
             .map(|(_, p)| p.binding.clone());
         View {
+            selection: self.active.get("desktop").and_then(|id| self.stamp(id)),
+            authorized: self
+                .history
+                .keys()
+                .filter_map(|id| Some((self.stamp(id)?, self.proposals.get(id)?.binding.clone())))
+                .collect(),
             generation: self.generation,
             staged: self.staged.iter().cloned().collect(),
             retired: self.disabled.iter().cloned().collect(),
             imported_minutes: self.imported_minutes,
+            import_receipt: self.import_receipt.clone(),
             disabled: current.is_some() && self.resolve(&["desktop"]).is_err(),
             current,
             previous,
@@ -348,17 +396,36 @@ pub fn settings(path: &str, change: Settings) -> Result<View> {
                 profile,
                 credential,
                 imported_minutes,
+                legacy_reference,
             } => {
                 if let Some(minutes) = imported_minutes {
+                    let reference = legacy_reference
+                        .filter(|s| {
+                            !s.is_empty() && !s.starts_with("duplix-v1:") && s != &credential
+                        })
+                        .ok_or("missing source reference")?;
+                    let receipt = ImportReceipt {
+                        source: "0.4.0".into(),
+                        activation: id.clone(),
+                        legacy_reference: reference,
+                    };
                     if base != 0
                         || !matches!(minutes, 5 | 10 | 20)
                         || (r.generation != 0
                             && (!r.history.contains_key(&id)
+                                || r.import_receipt.as_ref() != Some(&receipt)
                                 || r.imported_minutes != Some(minutes)))
                     {
                         return Err("invalid 0.4.0 import");
                     }
                     r.imported_minutes = Some(minutes);
+                    r.import_receipt = Some(receipt);
+                } else if legacy_reference.is_some()
+                    || r.import_receipt
+                        .as_ref()
+                        .is_some_and(|receipt| receipt.activation == id)
+                {
+                    return Err("inconsistent import source");
                 }
                 let binding = Binding {
                     id: id.clone(),
@@ -371,6 +438,15 @@ pub fn settings(path: &str, change: Settings) -> Result<View> {
                 r.desktop_change(id, base, binding)?;
             }
             Settings::Rollback { id, base, target } => {
+                if let Some(old) = r.proposals.get(&id) {
+                    if old.base == base && old.binding.id == target && r.history.contains_key(&id) {
+                        return Ok(r.view());
+                    }
+                    return Err("changed rollback");
+                }
+                if base != r.generation {
+                    return Err("stale rollback");
+                }
                 let binding = r
                     .view()
                     .previous
@@ -410,4 +486,145 @@ pub fn settings(path: &str, change: Settings) -> Result<View> {
         }
         Ok(r.view())
     })
+}
+
+use duplix_protocol::ReviewChange;
+#[derive(Serialize, Debug)]
+pub struct ReviewView {
+    pub generation: u64,
+    pub checklist: bool,
+    pub stamp: Option<String>,
+    pub activation: Option<String>,
+    pub proposal: Option<String>,
+    pub report: Option<String>,
+    pub approval: Option<String>,
+    pub comparison: Option<(usize, usize)>,
+}
+impl Registry {
+    fn review_view(&self, comparison: Option<(usize, usize)>) -> ReviewView {
+        let id = self.active.get("review");
+        let active = id.and_then(|k| self.proposals.get(k));
+        let generation = id.and_then(|k| self.history.get(k)).copied().unwrap_or(0);
+        let stamp = match (id, active) {
+            (None, None) if self.generation == 0 => Some("review/v1/0/builtin/C0".to_owned()),
+            (Some(key), Some(p))
+                if matches!(self.status(key), Some(ProposalState::Activated(_))) =>
+            {
+                Some(format!("review/v1/{generation}/{key}/{}", p.binding.id))
+            }
+            _ => None,
+        };
+        ReviewView {
+            generation: self.generation,
+            checklist: active.is_some_and(|p| p.binding.id == "C1"),
+            stamp,
+            activation: id.map(|_| format!("review/Z{generation}")),
+            proposal: id.cloned(),
+            report: active.map(|p| p.report.clone()),
+            approval: id.and_then(|k| self.grants.get(k)).cloned(),
+            comparison,
+        }
+    }
+    pub fn review_change(&mut self, change: ReviewChange) -> Result<ReviewView> {
+        let mut comparison = None;
+        match change {
+            ReviewChange::View => {}
+            ReviewChange::Prepare {
+                proposal,
+                base,
+                checklist,
+            } => {
+                if proposal.is_empty()
+                    || proposal.contains('/')
+                    || proposal.len() > 80
+                    || base != self.generation
+                    || self.review_view(None).checklist == checklist
+                {
+                    return Err("stale review proposal");
+                }
+                let report = format!("comparison:{proposal}");
+                let template = if checklist {
+                    comparison = Some(self.evaluation.compare_reviews(&report)?);
+                    "C1"
+                } else {
+                    self.evaluation.accept(
+                        &report,
+                        crate::evaluation::Request {
+                            binding: "C0".into(),
+                            evidence: format!("builtin/review/v1/{proposal}"),
+                            threshold: 1,
+                            required: vec![],
+                        },
+                        true,
+                    )?;
+                    self.evaluation.check(
+                        &report,
+                        crate::evaluation::Check {
+                            version: "local-compatibility/v1".into(),
+                            facts: BTreeMap::from([("local-read-only".into(), Some(true))]),
+                        },
+                    )?;
+                    "C0"
+                };
+                self.propose(
+                    &proposal,
+                    Proposal {
+                        scope: "review".into(),
+                        priority: 10,
+                        base,
+                        report,
+                        binding: Binding {
+                            id: template.into(),
+                            model: "local".into(),
+                            credential_ref: "none".into(),
+                            tools: "readonly-pr-v1".into(),
+                            prompt: format!("review/{template}"),
+                            rules: duplix_types::RULES,
+                        },
+                    },
+                )?;
+            }
+            ReviewChange::Activate { proposal, approval } => {
+                let p = self.proposals.get(&proposal).ok_or("missing proposal")?;
+                if p.scope != "review"
+                    || approval.is_empty()
+                    || approval.len() > 80
+                    || self
+                        .grants
+                        .iter()
+                        .any(|(key, value)| key != &proposal && value == &approval)
+                {
+                    return Err("invalid approval");
+                }
+                if let Some(old) = self.grants.get(&proposal) {
+                    if old != &approval {
+                        return Err("changed authorization");
+                    }
+                } else {
+                    self.approve(&proposal, &approval)?;
+                }
+                self.activate(&proposal)?;
+            }
+            ReviewChange::Withdraw { proposal } => {
+                let p = self.proposals.get(&proposal).ok_or("missing proposal")?;
+                if p.scope != "review" || p.binding.id != "C1" {
+                    return Err("unknown comparison");
+                }
+                self.evaluation.withdraw(&p.report)?;
+            }
+        }
+        Ok(self.review_view(comparison))
+    }
+}
+pub fn review_policy(path: &str, change: ReviewChange) -> Result<ReviewView> {
+    let mut db = Store::open(path)?;
+    if matches!(change, ReviewChange::View) {
+        let (version, bytes) = db.governance()?;
+        if version != 0 {
+            let r: Registry =
+                serde_json::from_slice(&bytes).map_err(|_| "invalid review registry")?;
+            return Ok(r.review_view(None));
+        }
+    }
+    db.transact(|r| r.review_change(change))
 }

@@ -1296,7 +1296,7 @@ private final class RejectedRequestProtocol: URLProtocol, @unchecked Sendable {
         let view = remote.view()
         return Companion.Command(session: try #require(view["session"] as? String), id: id, action: "submit",
                                  value: text, version: 1, cursor: try #require(view["cursor"] as? Int),
-                                 task: try #require(view["task"] as? String), run: view["run"] as? String)
+                                 task: try #require(view["task"] as? String), run: view["run"] as? String, questionID: view["questionID"] as? String)
     }
     let start = try command("a", "query")
     #expect(remote.apply(start))
@@ -1607,13 +1607,26 @@ private final class RejectedRequestProtocol: URLProtocol, @unchecked Sendable {
     #expect(try ConfigurationStore(file: file).view().generation == 0)
     #expect(throws: EmbeddedRun.Invalid.self) { try store.activate(current, credential: account, base: 0, importedMinutes: 99) }
     #expect(try store.view().generation == 0)
-    let active = try store.activate(current, credential: account, base: 0, importedMinutes: source.legacyMinutes)
+    let request = UUID()
+    let reference = try Vault.account(old)
+    let active = try store.activate(current, credential: account, base: 0, importedMinutes: source.legacyMinutes,
+                                    legacyReference: reference, requestID: request)
+    #expect(active.import_receipt?.source == "0.4.0")
+    #expect(active.import_receipt?.activation == request.uuidString)
+    #expect(active.import_receipt?.legacy_reference == reference && reference != account)
+    #expect(try store.activate(current, credential: account, base: 0, importedMinutes: 20,
+                               legacyReference: reference, requestID: request).generation == 1)
+    #expect(throws: EmbeddedRun.Invalid.self) {
+        try store.activate(current, credential: account, base: 0, importedMinutes: 20,
+                           legacyReference: "other", requestID: request)
+    }
     #expect(active.imported_minutes == 20 && active.generation == 1 && active.staged.isEmpty)
     #expect(defaults.data(forKey: "duplix.profile") == encoded)
     #expect(defaults.object(forKey: Assistant.consentKey) == nil && !defaults.bool(forKey: "duplix.history"))
     defaults.set(Data("modified by old copy".utf8), forKey: "duplix.profile")
     let reopened = try Assistant.Source.read(defaults, store: ConfigurationStore(file: file))
     #expect(reopened.profile == current && reopened.legacyMinutes == nil)
+    #expect(reopened.importedMinutes == 20 && reopened.generation == active.generation)
     #expect(try store.view().generation == 1)
 }
 

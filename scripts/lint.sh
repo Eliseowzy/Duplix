@@ -91,7 +91,7 @@ fi
 
 if grep -En 'TaskBudget\(|Narration\(|BatchPolicy\(|StallGuard\(|func (executeBatch|executeAction|endTurn)\(' Sources/Duplix/Operator.swift; then
   fail "one-decision-loop" "Only embedded step may advance Run state."
-elif ! grep -q 'try EmbeddedRun(' Sources/Duplix/Operator.swift; then
+elif ! grep -q 'try await EmbeddedRun.open(' Sources/Duplix/Operator.swift; then
   fail "embedded-runtime" "Operator must use EmbeddedRun."
 else
   pass "one-decision-loop"
@@ -124,6 +124,7 @@ pass "swift-test-warnings-as-errors"
 Tests/Interaction/run.sh --build-only
 Tests/Live/run.sh --build-only
 Tests/G2/run.sh --build-only
+node Tests/Acceptance/companion.mjs .build/debug/Duplix
 node --test Tests/G2/paired.mjs Tests/G2/loopback.mjs
 node Tests/Acceptance/memory.mjs
 node Tests/Acceptance/retry.mjs

@@ -2,11 +2,21 @@ import AppKit
 import DuplixCore
 
 MainActor.assumeIsolated {
-    if CommandLine.arguments.dropFirst().first == "--inspect-log" {
+    if CommandLine.arguments.dropFirst().first == "--companion-check" {
+        // This diagnostic never authorizes a command or loads saved settings.
+        let model = Assistant(loadSettings: false)
+        let pipe = CompanionPipe(Companion(model: model), model: model, allowed: { _ in false })
+        Task { await pipe.serve(); exit(0) }
+        dispatchMain()
+    }
+    let lookup = CommandLine.arguments.dropFirst().first == "--lookup-log"
+    if lookup || CommandLine.arguments.dropFirst().first == "--inspect-log" {
         let args = CommandLine.arguments
-        guard args.count == 4, let task = UUID(uuidString: args[2]) else { exit(64) }
+        guard args.count == (lookup ? 5 : 4), let task = UUID(uuidString: args[2]) else { exit(64) }
+        let original = lookup ? UUID(uuidString: args[3]) : nil
+        guard !lookup || original != nil else { exit(64) }
         do {
-            let log = try EmbeddedRun.inspect(task: task, journal: URL(fileURLWithPath: args[3]))
+            let log = try EmbeddedRun.inspect(task: task, journal: URL(fileURLWithPath: args[lookup ? 4 : 3]), original: original)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             FileHandle.standardOutput.write(try encoder.encode(log))

@@ -88,8 +88,28 @@ fn register(
     }
     result
 }
+fn governed(binding: &str) -> bool {
+    binding.starts_with("desktop/v1/") || binding.starts_with("review/v1/")
+}
 pub fn request(input: Request) -> Option<Vec<u8>> {
     match input {
+        Request::ReviewPolicy {
+            version: VERSION,
+            path,
+            change,
+        } => {
+            serde_json::to_vec(&duplix_runtime::adaptation::review_policy(&path, change).ok()?).ok()
+        }
+        Request::ReviewRows {
+            version: VERSION,
+            checklist,
+            source,
+            rows,
+            complete,
+        } => serde_json::to_vec(
+            &duplix_runtime::evaluation::review_rows(checklist, source, rows, complete).ok()?,
+        )
+        .ok(),
         Request::Settings {
             version: VERSION,
             path,
@@ -98,11 +118,20 @@ pub fn request(input: Request) -> Option<Vec<u8>> {
             let view = duplix_runtime::adaptation::settings(&path, change).ok()?;
             serde_json::to_vec(&view).ok()
         }
+        Request::Adopt {
+            version: VERSION,
+            initial,
+            configuration,
+            journal,
+            full,
+        } => register(initial.task.clone(), false, || {
+            Host::adopt(initial, configuration, journal, full).ok()
+        }),
         Request::Open {
             version: VERSION,
             initial,
             journal,
-        } => register(initial.task.clone(), false, || {
+        } if !governed(&initial.binding) => register(initial.task.clone(), false, || {
             match journal {
                 Some(path) => Host::logged(initial, &path),
                 None => Host::new(initial),
@@ -114,7 +143,7 @@ pub fn request(input: Request) -> Option<Vec<u8>> {
             initial,
             path,
             full,
-        } => register(initial.task.clone(), false, || {
+        } if !governed(&initial.binding) => register(initial.task.clone(), false, || {
             Host::retain(initial, &path, full).ok()
         }),
         Request::Recover {
@@ -123,15 +152,23 @@ pub fn request(input: Request) -> Option<Vec<u8>> {
             task,
             run,
             binding,
-        } => register(task.clone(), true, || {
-            Host::recover(&path, &task, &run, &binding).ok()
+            configuration,
+        } => register(task.clone(), true, || match configuration {
+            Some(config) => Host::resume_selected(config, &path, &task, &run, &binding).ok(),
+            None if !governed(&binding) => Host::recover(&path, &task, &run, &binding).ok(),
+            _ => None,
         }),
         Request::Inspect {
             version: VERSION,
             journal,
             task,
+            original,
         } => {
-            let j = duplix_runtime::storage::Store::inspect_file(journal, "local", &task).ok()?;
+            let j = match original {
+                Some(command) => Host::lookup(&journal, &task, &command),
+                None => duplix_runtime::storage::Store::inspect_file(journal, "local", &task),
+            }
+            .ok()?;
             if j.task != task {
                 return None;
             }
@@ -139,7 +176,11 @@ pub fn request(input: Request) -> Option<Vec<u8>> {
                 "revision":revision,"turn":a.turn,"index":a.index,"status":a.status,"reviewed":a.reviewed,
                 "write":a.write,"impact":a.impact
             })).collect::<Vec<_>>();
-            serde_json::to_vec(&serde_json::json!({"run":j.run,"attempts":j.attempts.len(),"unsafe":j.unsafe_to_repeat(),"details":details})).ok()
+            let mut view = serde_json::json!({"run":j.run,"attempts":j.attempts.len(),"unsafe":j.unsafe_to_repeat(),"details":details});
+            if let Some(stamp) = j.adoption {
+                view["adoption"] = stamp.into();
+            }
+            serde_json::to_vec(&view).ok()
         }
         Request::Host {
             version: VERSION,

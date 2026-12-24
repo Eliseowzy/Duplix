@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 import DuplixCore
 
 /// A single trusted transport owns one session. The public view never contains
@@ -9,6 +10,7 @@ import DuplixCore
         let version, cursor: Int
         let task: String
         var run: String? = nil
+        var questionID: String? = nil
     }
     private let session = UUID().uuidString
     private let model: Assistant
@@ -23,7 +25,12 @@ import DuplixCore
     init(model: Assistant) { self.model = model }
 
     func revoke() {
+        guard !revoked else { return }
         revoked = true
+        if owner == model.taskID && execution == model.executionID && model.busy { model.interrupt() }
+        owner = nil
+        execution = nil
+        selection = nil
         accepted.removeAll()
         previous = Data()
     }
@@ -48,6 +55,7 @@ import DuplixCore
                 } else if !model.prompt.isEmpty {
                     state["text"] = model.prompt
                     state["question"] = true
+                    state["questionID"] = model.questionID?.uuidString
                 } else {
                     state["text"] = "正在处理…"
                 }
@@ -110,9 +118,11 @@ import DuplixCore
             guard c.cursor == cursor, !text.isEmpty, !model.awaitingLocalApproval, !model.recording,
                   !model.consentNeeded, !model.config, model.closing == nil else { return false }
             if model.busy {
-                guard owner == model.taskID, !model.prompt.isEmpty else { return false }
+                guard owner == model.taskID, !model.prompt.isEmpty, let question = model.questionID,
+                      c.questionID == question.uuidString else { return false }
                 model.answerPrompt(text)
             } else {
+                guard c.questionID == nil, model.hasConsent else { return false }
                 stopped = false
                 let task = UUID()
                 model.start(.text(text), task: task)
@@ -125,5 +135,76 @@ import DuplixCore
         }
         accepted[c.id] = c
         return true
+    }
+}
+
+// Both the signed host and the isolated demo use this transport. Only the
+// launcher's inherited descriptors are used. There is no system-wide listener.
+@MainActor final class CompanionPipe {
+    private let session: Companion
+    private let model: Assistant
+    private let allowed: (String) -> Bool
+    private var cursor = 0
+    private var changes: AnyCancellable?
+    private var closed = false
+    private let channel = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingNewest(64))
+
+    init(_ session: Companion, model: Assistant, allowed: @escaping (String) -> Bool = { _ in true }) {
+        self.session = session
+        self.model = model
+        self.allowed = allowed
+    }
+
+    func revoke() {
+        guard !closed else { return }
+        closed = true
+        changes = nil
+        session.revoke()
+        channel.continuation.yield(Data("{\"revoked\":true}\n".utf8))
+        channel.continuation.finish()
+    }
+
+    private func publish(_ reply: Object = [:]) {
+        guard !closed else { return }
+        let state = session.view()
+        guard let next = state["cursor"] as? Int, next > cursor || !reply.isEmpty else { return }
+        cursor = next
+        var object = reply
+        object["state"] = state
+        guard var data = try? JSONSerialization.data(withJSONObject: object) else { revoke(); return }
+        data.append(10)
+        if case .dropped = channel.continuation.yield(data) { revoke() }
+    }
+
+    func serve(observe: @escaping @MainActor () -> Void = {}) async {
+        let writes = channel.stream
+        Task.detached { [weak self] in
+            do {
+                for await bytes in writes {
+                    if await self?.closed != false { break }
+                    try FileHandle.standardOutput.write(contentsOf: bytes)
+                }
+                if await self?.closed != false {
+                    try FileHandle.standardOutput.write(contentsOf: Data("{\"revoked\":true}\n".utf8))
+                }
+            } catch { await self?.revoke() }
+        }
+        defer { revoke() }
+        changes = model.objectWillChange.sink { [weak self] in
+            Task { @MainActor in
+                guard let self, !self.closed else { return }
+                self.publish()
+                observe()
+            }
+        }
+        publish()
+        do {
+            for try await line in FileHandle.standardInput.bytes.lines {
+                guard !closed, line.utf8.count <= 4096,
+                      let command = try? JSONDecoder().decode(Companion.Command.self, from: Data(line.utf8)) else { return }
+                let ok = allowed(command.action) && session.apply(command)
+                publish(["id": command.id, "accepted": ok])
+            }
+        } catch { return }
     }
 }

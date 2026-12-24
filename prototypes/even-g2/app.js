@@ -30,7 +30,7 @@ function send(action, value = '') {
   const command = { action, value }
   if (ticket) Object.assign(command, {
     version: 1, id: crypto.randomUUID(), session: current.session,
-    task: current.task, run: current.run, cursor: current.cursor,
+    task: current.task, run: current.run, cursor: current.cursor, questionID: current.questionID,
   })
   async function transmit() {
     const res = await fetch('/action' + query, {
@@ -147,6 +147,14 @@ function display(s) {
 const source = new EventSource('/events' + query)
 source.onmessage = (e) => {
   const next = JSON.parse(e.data)
+  if (ticket && next.revoked) {
+    source.close()
+    current = selectedId = unconfirmedStop = undefined
+    field.value = ''
+    display({ kind: 'idle', hints: [] })
+    status.textContent = '连接已撤销'
+    return
+  }
   if (ticket && current && next.session === current.session && next.cursor < current.cursor) return
   if (ticket && next.kind === 'list') next.index = Math.max(0, next.items.findIndex((i) => i.id === selectedId))
   if (ticket && current?.session !== next.session) { selectedId = undefined; unconfirmedStop = undefined }

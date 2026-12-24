@@ -244,7 +244,6 @@ final class Transport: Conversation {
         session = makeSession()
         socket = session.webSocketTask(with:request)
         socket.maximumMessageSize = 2_000_000
-        socket.resume()
     }
 
     func close() {
@@ -253,6 +252,8 @@ final class Transport: Conversation {
     }
 
     func send(_ events: [Object]) async throws {
+        try Task.checkCancellation()
+        if socket.state == .suspended { socket.resume() }
         for event in events {
             try Task.checkCancellation()
             let data = try JSONSerialization.data(withJSONObject:event)

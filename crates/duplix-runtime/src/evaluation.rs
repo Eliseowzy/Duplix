@@ -30,6 +30,8 @@ struct Report {
 }
 #[derive(Default, Serialize, Deserialize)]
 pub struct Evaluation {
+    #[serde(default)]
+    comparisons: BTreeMap<String, (String, String)>,
     reports: BTreeMap<String, Report>,
     #[serde(default)]
     batches: BTreeMap<String, (String, Vec<String>)>,
@@ -129,6 +131,14 @@ impl Evaluation {
                 || !matches!(r.verdict, Verdict::Pass(_))
             {
                 return false;
+            }
+            if let Some((left, right)) = self.comparisons.get(key) {
+                let (Ok(a), Ok(b)) = (self.summary(left), self.summary(right)) else {
+                    return false;
+                };
+                if a.measured != 4 || b.measured != 4 || b.passed != 4 || a.passed >= b.passed {
+                    return false;
+                }
             }
             stack.extend(r.request.required.iter().map(String::as_str));
         }
@@ -263,5 +273,117 @@ impl Evaluation {
             }
         }
         Ok(counts)
+    }
+}
+
+/// A revision is checked against a caller-supplied immutable manifest. The
+/// manifest stays in memory. Never manufacture rows when a repository failed.
+#[derive(Serialize, Debug)]
+pub struct ReviewRows {
+    pub rows: Vec<String>,
+    pub matched: usize,
+    pub expected: usize,
+    pub verified: bool,
+    pub repaired: bool,
+}
+pub fn review_rows(
+    checklist: bool,
+    source: Vec<String>,
+    mut rows: Vec<String>,
+    complete: bool,
+) -> Result<ReviewRows> {
+    use std::collections::BTreeSet;
+    if source.len() > 16_000 || rows.len() > 16_000 {
+        return Err("oversized report");
+    }
+    let expected = source.len();
+    let unique: BTreeSet<_> = source.iter().collect();
+    if unique.len() != expected || unique.iter().any(|s| s.is_empty()) {
+        return Err("ambiguous manifest");
+    }
+    let repaired = checklist && complete && rows != source;
+    if repaired {
+        rows.clone_from(&source);
+    }
+    let actual: BTreeSet<_> = rows.iter().collect();
+    let matched = unique.intersection(&actual).count();
+    let verified = complete && matched == expected && rows.len() == expected;
+    Ok(ReviewRows {
+        rows,
+        expected,
+        matched,
+        verified,
+        repaired,
+    })
+}
+
+impl Evaluation {
+    /// K1 scores entries, B7 scores independent samples. Only summaries of
+    /// these four synthetic fixtures can be retained by this adapter.
+    pub fn compare_reviews(&mut self, id: &str) -> Result<(usize, usize)> {
+        let mut reports = vec![];
+        let mut scores = vec![];
+        for variant in ["C0", "C1"] {
+            let mut samples = vec![];
+            for index in 0..4 {
+                let source = (1..=index + 2)
+                    .map(|i| format!("repo-{index}#{i}"))
+                    .collect::<Vec<_>>();
+                let mut draft = source.clone();
+                if index == 2 {
+                    draft.pop();
+                }
+                let product = review_rows(variant == "C1", source, draft, true)?;
+                let sample = format!("{id}/{variant}/{index}");
+                self.accept(
+                    &sample,
+                    Request {
+                        binding: variant.into(),
+                        evidence: format!("B7/v1/{index}/{variant}"),
+                        threshold: 1,
+                        required: vec![],
+                    },
+                    true,
+                )?;
+                self.check(
+                    &sample,
+                    Check {
+                        version: "K1/v1".into(),
+                        facts: BTreeMap::from([("all-entries".into(), Some(product.verified))]),
+                    },
+                )?;
+                samples.push(sample);
+            }
+            let batch = format!("{id}/{variant}");
+            let summary = self.group(&batch, variant, samples)?;
+            if summary.measured != 4 {
+                return Err("incomplete comparison");
+            }
+            reports.push(batch);
+            scores.push(summary.passed);
+        }
+        self.accept(
+            id,
+            Request {
+                binding: "C1".into(),
+                evidence: format!("B7/K1/v1/{id}"),
+                threshold: 2,
+                required: vec![],
+            },
+            true,
+        )?;
+        self.check(
+            id,
+            Check {
+                version: "B7/K1/v1".into(),
+                facts: BTreeMap::from([
+                    ("improved".into(), Some(scores[0] < scores[1])),
+                    ("complete".into(), Some(scores[1] == 4)),
+                ]),
+            },
+        )?;
+        self.comparisons
+            .insert(id.into(), (reports[0].clone(), reports[1].clone()));
+        Ok((scores[0], scores[1]))
     }
 }

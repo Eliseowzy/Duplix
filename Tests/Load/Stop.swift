@@ -41,9 +41,9 @@ import DuplixCore
         for _ in 0..<30 {
             let journal = ["journal", "full"].contains(load) ? root.appending(path: UUID().uuidString) : nil
             let start = now()
-            let engine = try EmbeddedRun(task: UUID(), run: UUID(), goal: "synthetic", binding: "load",
+            let engine = try await EmbeddedRun.open(task: UUID(), run: UUID(), goal: "synthetic", binding: "load",
                                          seconds: 30, journal: journal, recoverable: load == "full")
-            guard try engine.fact(["kind":"start"]).first?.kind == "model" else { throw Failure.protocolError }
+            guard try await engine.record(["kind":"start"]).first?.kind == "model" else { throw Failure.protocolError }
             open.append(now() - start)
             let tick = now()
             try await Task.sleep(for: .milliseconds(5))
@@ -52,10 +52,10 @@ import DuplixCore
             try engine.block(UUID())
             recording.append(now() - block)
             let stop = now()
-            guard try engine.fact(["kind":"cancel"]).first?.kind == "cleanup" else { throw Failure.protocolError }
+            guard try await engine.record(["kind":"cancel"]).first?.kind == "cleanup" else { throw Failure.protocolError }
             blocked.append(now() - stop)
             let clean = now()
-            guard try engine.fact(["kind":"cleaned"]).last?.outcome?.kind == "cancelled" else { throw Failure.protocolError }
+            guard try await engine.record(["kind":"cleaned"]).last?.outcome?.kind == "cancelled" else { throw Failure.protocolError }
             cleanup.append(now() - clean)
         }
         await worker.value

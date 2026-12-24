@@ -168,14 +168,8 @@ private struct PairedPanel: View {
         // local decision handlers as the panel, without sending any OS input.
         let demo = gui && ProcessInfo.processInfo.environment["DUPLIX_DEMO_CHECK"] == "1"
         var responded = Set<UUID>()
-        let updates = Task { @MainActor in
-            var last = 0
-            while !Task.isCancelled {
-                let view = session.view()
-                if let cursor = view["cursor"] as? Int, cursor != last {
-                    emit(["state": view])
-                    last = cursor
-                }
+        let pipe = CompanionPipe(session, model: assistant)
+        await pipe.serve {
                 if demo && !assistant.prompt.isEmpty && assistant.busy &&
                     responded.insert(assistant.executionID).inserted {
                     let id = assistant.executionID
@@ -191,16 +185,6 @@ private struct PairedPanel: View {
                     }
                 }
                 if demo { precondition(desktop.writes == 0) }
-                try? await Task.sleep(for: .milliseconds(25))
-            }
         }
-        defer { updates.cancel(); assistant.interrupt(); session.revoke() }
-        do {
-            for try await line in FileHandle.standardInput.bytes.lines {
-                guard let command = try? JSONDecoder().decode(Companion.Command.self, from: Data(line.utf8)) else { continue }
-                let ok = session.apply(command)
-                emit(["id": command.id, "accepted": ok, "state": session.view()])
-            }
-        } catch { return }
     }
 }
