@@ -128,6 +128,15 @@ DUPLIX_SIGNING_IDENTITY=- DUPLIX_ARCH=universal ./build.sh .build/isolated
 
 另外执行 `bash Tests/Load/bridge.sh 基线目录`。它在独立探针里编译两个版本的原始 Swift 源码，在调用实际 C 接口前后计数。再用 `node --test Tests/Load/pressure.mjs` 保持 16 个订阅者和一个不完整的请求，连续执行 30 个新任务的提交和停止。该测试使用上面检查生成的 `.build/g2-host`。
 
+冻结候选的前台及全链路验收可按以下方式复验。先在解锁的 Apple Silicon 桌面上执行第一条命令。第二条命令需要本地已有两个 Git 提交及离线 Cargo 依赖，单独导出两个版本并编译临时观测程序。合成输入只通过环回地址传输，命令打印包含 `pipeline.log` 和 `pipeline.json` 的目录。
+
+```sh
+bash Tests/Acceptance/panel.sh dist/Duplix-embedded-89c43b8-universal.zip ede05bc1930b5c57b217da1e795e656c47c0d511b15e7e8e343f14217287a68b
+bash Tests/Load/pipeline.sh
+```
+
+媒体观测点与源码逐处对应。若导出版本的语句发生变化，准备脚本会中止。修改探针时同时核对 [Rust 观测点](../Tests/Load/Pipeline/prepare.py)、[Swift 观测点](../Tests/Load/Pipeline/swift.py)、[独立接收端](../Tests/Load/Pipeline/recipient.mjs) 和 [逐帧断言](../Tests/Load/Pipeline/measure.mjs)。核验现有记录时，在仓库根目录运行 `python3 Tests/Acceptance/report.py dist/Duplix-embedded-89c43b8/verify.log --evidence dist/Duplix-embedded-89c43b8`。
+
 在菜单「本地评审查询」中打开 [示例](review-example.json)，输入 `u`。预期依次出现 team/one#3 与 team/two#5，并说明 team/missing 未覆盖。时间使用相同单位的整数，起止边界均包含。明确空数组表示已查询且无记录，缺失键表示信息不足。文件上限 2 MB，最多 16 个仓库，每仓库 1000 行。
 
 动作日志和执行记录都可用包内的 `Duplix --inspect-log 任务UUID 文件路径` 在本机只读核实。文件名为 `任务UUID_执行UUID.sqlite`。返回的 JSON 仅含执行标识、次数、风险标记及分项回执。参数错误退出 64，无法核实退出 1。禁止把无法核实解释成可以重发。

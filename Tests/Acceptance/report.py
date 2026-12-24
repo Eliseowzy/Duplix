@@ -56,6 +56,8 @@ if args.evidence:
         "demo.log": ["G2 submission", "changed target, zero virtual writes", "PASS paired Mac and G2"],
         "increment.log": ["PASS archive change relink"],
         "pressure.log": ["G2 full visible", "G2 full accepted", "G2 full clean", "ℹ pass 1", "ℹ fail 0"],
+        "pipeline.log": ["PASS detected forced JPEG copy and unchanged content",
+                         "PASS per-frame delivery, stage counts, baseline parity and negative controls"],
         "bridge.log": ["PASS matching ABI borrow, reply and release counts"],
         "rust-extra.log": ["saturated_close_fences_waiters_and_task ... ok",
                            "checkpoint=journal-no-start last_revision=4 recipient=0", "local block through snapshot"],
@@ -84,6 +86,59 @@ if args.evidence:
             if not 0 <= median <= p95 <= maximum < 50 or (op != "mainTickDelay" and p95 >= 10):
                 raise SystemExit(f"Failed threshold {mode} {op}")
     checked.append("load.log")
+    # Foreground acceptance must use default application delivery in both
+    # slices of the exact archive that passed the package checks.
+    name = f"Duplix-embedded-{candidate[:7]}-universal.zip"
+    hashes = (evidence / "SHA256SUMS").read_text().splitlines()
+    digests = [row.split()[0] for row in hashes if row.endswith("  " + name)]
+    if len(digests) != 1 or not re.fullmatch("[a-f0-9]{64}", digests[0]):
+        raise SystemExit("Missing candidate digest")
+    if f"{digests[0]}  {name}" not in (evidence / "bundles.log").read_text().splitlines():
+        raise SystemExit("Panel archive does not match the package test")
+    panel = (evidence / "panel.log").read_text().splitlines()
+    passed = "PASS history, select all, pointer, glow, result cards and reset"
+    if (not panel or panel[0] != f"verified {digests[0]}" or panel.count(passed) != 2
+            or any("Window responder only" in line or "No key panel" in line for line in panel)
+            or [line for line in panel if "--panel-test" in line] !=
+               ["arm64 --panel-test exit=0", "x86_64 --panel-test exit=0"]):
+        raise SystemExit("Incomplete foreground panel evidence")
+    checked.append("panel.log")
+    media = json.loads((evidence / "pipeline.json").read_text())
+    versions = ["85a4653", candidate[:7]]
+    modes = ["qwen", "gemini", "openai", "chat", "responses"]
+    groups = {(g["version"], g["mode"]): g for g in media["groups"]}
+    if (media["count"] != 120 or len(media["groups"]) != 10 or
+            set(groups) != {(v, m) for v in versions for m in modes}):
+        raise SystemExit("Incomplete media coverage")
+    for route in modes:
+        old, new = (groups[v, route] for v in versions)
+        rows = new["rows"]
+        audio = route in ("qwen", "gemini", "openai")
+        if (len(rows) != 120 or old["rows"] != rows or old["patterns"] != new["patterns"]
+                or len({r["jpegSHA256"] for r in rows}) != 120
+                or len({r["audioSHA256"] for r in rows}) != (120 if audio else 1)
+                or {r["pattern"] for r in rows} != set(range(len(new["patterns"])))):
+            raise SystemExit(f"Unmatched media receipts {route}")
+        for row in rows:
+            if (not re.fullmatch("[a-f0-9]{64}", row["jpegSHA256"]) or not 50000 < row["bytes"] <= 180000
+                    or not re.fullmatch("[a-f0-9]{64}" if audio else "-", row["audioSHA256"])):
+                raise SystemExit(f"Invalid media receipt {route}")
+        for pattern in new["patterns"]:
+            if bool(pattern["sound"]) != audio:
+                raise SystemExit(f"Unexpected audio coverage {route}")
+            for stream in filter(None, [pattern["picture"], pattern["sound"]]):
+                stages = stream["stages"]
+                copies = [s for s in stages.values() if s["kind"].startswith("copy")]
+                converted = [s for s in stages.values() if s["kind"].startswith("convert")]
+                if (len(copies) != stream["copies"] or sum(s["n"] for s in copies) != stream["operations"]
+                        or len(converted) != stream["conversions"]
+                        or stages["hostTransfer"]["kind"] != "share" or stages["ffiInput"]["kind"] != "share"
+                        or stages["swiftReply"]["kind"] != "copy"):
+                    raise SystemExit(f"Invalid media counts {route}")
+    if (media["control"]["stages"]["hostTransfer"]["kind"] != "copy" or
+            media["control"]["copies"] != groups[candidate[:7], "qwen"]["patterns"][0]["picture"]["copies"] + 1):
+        raise SystemExit("Forced JPEG copy undetected")
+    checked.append("pipeline.json")
 pending = [k for k, v in matrix.items() if v["status"] in {"证据不足", "不通过"}]
 print(json.dumps({
     "candidate": candidate,
