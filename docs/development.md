@@ -112,7 +112,7 @@ unzip -l dist/Duplix-source.zip
 
 ## 候选版 Mac 验收
 
-使用 [本地验收记录](../spec/acceptance.md) 对照 [实施说明](../spec/implementation.md)。从同一份 Git 导出构建、签名和测试。以下命令从仓库根目录执行，双端图形演练仅适用于 Apple Silicon 交互会话。
+使用 [本地验收记录](../spec/08-acceptance.md) 对照 [实施说明](../spec/07-implementation.md)。从同一份 Git 导出构建、签名和测试。以下命令从仓库根目录执行，双端图形演练仅适用于 Apple Silicon 交互会话。
 
 ```sh
 npm ci --prefix prototypes/even-g2 --ignore-scripts --no-fund --no-audit

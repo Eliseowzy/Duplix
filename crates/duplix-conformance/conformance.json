@@ -1,5 +1,5 @@
 {
-  "spec": "spec/agent-execution-model.md",
+  "spec": "spec/02-agent-execution-model.md",
   "spec_version": "0.1",
   "rules": 1,
   "implementation": "duplix-core + duplix-shell 0.5.0",

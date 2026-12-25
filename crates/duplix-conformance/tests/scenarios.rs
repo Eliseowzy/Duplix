@@ -1,4 +1,4 @@
-//! Executable conformance scenarios from spec/agent-execution-model.md §8.2 & §8.3
+//! Executable conformance scenarios from spec/02-agent-execution-model.md §8.2 & §8.3
 //! running under the incremental Monitor.
 
 use duplix_conformance::monitor::Monitor;

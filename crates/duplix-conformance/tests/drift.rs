@@ -1,5 +1,5 @@
 //! Drift checks: ensure conformance.json stays synchronized with
-//! spec/agent-execution-model.md and adapter::spec_phase.
+//! spec/02-agent-execution-model.md and adapter::spec_phase.
 #![deny(clippy::wildcard_enum_match_arm)]
 
 use duplix_conformance::adapter::spec_phase;
@@ -45,8 +45,8 @@ fn extract_table_first_col(section: &str, prefix: &str) -> BTreeSet<String> {
 
 #[test]
 fn spec_tables_match_conformance_manifest() {
-    let spec_path = repo_root().join("spec/agent-execution-model.md");
-    let spec = std::fs::read_to_string(&spec_path).expect("read spec/agent-execution-model.md");
+    let spec_path = repo_root().join("spec/02-agent-execution-model.md");
+    let spec = std::fs::read_to_string(&spec_path).expect("read spec/02-agent-execution-model.md");
     let manifest: Value =
         serde_json::from_str(include_str!("../conformance.json")).expect("valid conformance.json");
 

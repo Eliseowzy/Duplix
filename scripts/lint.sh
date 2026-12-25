@@ -111,10 +111,10 @@ fi
 
 spec_id_ok=1
 for entry in \
-  "spec/common.md:COMMON" \
-  "spec/agent-execution-model.md:EXEC" \
-  "spec/agent-evaluation-model.md:EVAL" \
-  "spec/agent-adaptation-model.md:ADAPT"; do
+  "spec/01-common.md:COMMON" \
+  "spec/02-agent-execution-model.md:EXEC" \
+  "spec/03-agent-evaluation-model.md:EVAL" \
+  "spec/04-agent-adaptation-model.md:ADAPT"; do
   spec_file="${entry%%:*}"
   spec_prefix="${entry##*:}"
   spec_tags="$(grep -oE '\*\*\[[A-Z]+-R-[0-9.]+-[0-9]+\]\*\*' "$spec_file" || true)"

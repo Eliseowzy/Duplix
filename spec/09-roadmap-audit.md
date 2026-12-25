@@ -1,6 +1,6 @@
 # Duplix 路线图逐节复查
 
-候选代码 `d2aa92fe0efe8f5ac05e33dab7d80cd9f24f79fe`，基线 `85a4653`。本次沿[路线图](refactoring-roadmap.md)从应用入口追到提交点，再核对失败时能否阻止外部影响。按编号查结果见[验收矩阵](acceptance.md)，计量口径、构建和生产门槛见[实施记录](implementation.md)。
+候选代码 `d2aa92fe0efe8f5ac05e33dab7d80cd9f24f79fe`，基线 `85a4653`。本次沿[路线图](06-refactoring-roadmap.md)从应用入口追到提交点，再核对失败时能否阻止外部影响。按编号查结果见[验收矩阵](08-acceptance.md)，计量口径、构建和生产门槛见[实施记录](07-implementation.md)。
 
 ## 本次发现并修正
 

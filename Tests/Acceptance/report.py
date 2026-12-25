@@ -61,7 +61,7 @@ parser.add_argument("log", type=Path)
 parser.add_argument("--require-complete", action="store_true", help="fail on pending numbered rows")
 parser.add_argument("--evidence", type=Path, help="also verify the supplemental evidence directory")
 args = parser.parse_args()
-doc = (root / "spec/acceptance.md").read_text()
+doc = (root / "spec/08-acceptance.md").read_text()
 log = args.log.read_text()
 expected = set()
 for prefix, count, width in [

@@ -4,7 +4,7 @@
 
 ## 1. 规范来源与版本
 
-- 规范位于 [spec/](spec/)，包含执行模型（[agent-execution-model.md](spec/agent-execution-model.md)）、评估模型（[agent-evaluation-model.md](spec/agent-evaluation-model.md)）和适应模型（[agent-adaptation-model.md](spec/agent-adaptation-model.md)），其中执行模型第 1–8 节为规范性正文，当前版本 `v0.1`。
+- 规范位于 [spec/](spec/)，包含执行模型（[02-agent-execution-model.md](spec/02-agent-execution-model.md)）、评估模型（[03-agent-evaluation-model.md](spec/03-agent-evaluation-model.md)）和适应模型（[04-agent-adaptation-model.md](spec/04-agent-adaptation-model.md)），其中执行模型第 1–8 节为规范性正文，当前版本 `v0.1`。
 - 修改规范性条款时必须同步升级规范版本号，并更新 [crates/duplix-conformance/conformance.json](crates/duplix-conformance/conformance.json) 及对应验证；不得静默漂移。
 
 ## 2. 分层架构与写权限

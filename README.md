@@ -4,6 +4,10 @@
 
 <h1 align="center">Duplix</h1>
 
+<p align="center">
+  <a href="README.md">简体中文</a> · <a href="README.en.md">English</a> · <a href="README.zh-Hant.md">繁體中文</a> · <a href="README.ja.md">日本語</a> · <a href="README.ko.md">한국어</a>
+</p>
+
 <p align="center"><strong>说出你的目标，让 AI 操作你的电脑。</strong></p>
 <p align="center">当前支持 macOS 14+ · Rust 核心 + Swift 6 · <a href="LICENSE">Apache 2.0</a></p>
 
@@ -15,7 +19,7 @@ Duplix 是一款开源桌面助手，目前支持 macOS。按下 <kbd>⌃</kbd> 
 
 *界面演示使用 Duplix 的悬浮条和结果卡片组件，通知与回答均为虚构示例。*
 
-Duplix 0.5.0 使用[嵌入式 Rust 运行时](crates/duplix-runtime/src/lib.rs)，可运行 `cargo test --locked` 检查决策、提交、协议与恢复行为。[开发阶段的验收记录](spec/acceptance.md)列出了当时的验证范围。桌面客户端仍使用 macOS 原生界面、权限和输入接口。详见[架构](docs/architecture.md)。
+Duplix 0.5.0 使用[嵌入式 Rust 运行时](crates/duplix-runtime/src/lib.rs)，可运行 `cargo test --locked` 检查决策、提交、协议与恢复行为。[开发阶段的验收记录](spec/08-acceptance.md)列出了当时的验证范围。桌面客户端仍使用 macOS 原生界面、权限和输入接口。详见[架构](docs/architecture.md)。
 
 ## 可以试试这些指令
 

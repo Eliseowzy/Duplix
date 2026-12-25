@@ -1,4 +1,4 @@
-//! Executable vocabulary from spec/agent-execution-model.md v0.1.
+//! Executable vocabulary from spec/02-agent-execution-model.md v0.1.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;

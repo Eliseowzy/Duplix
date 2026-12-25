@@ -2,7 +2,7 @@
 
 [返回首页](../README.md) · [开发与测试](development.md)
 
-[决策内核](../crates/duplix-core/src/decision.rs)通过 `step` 计算候选状态和有序意图。[Shell](../crates/duplix-shell/src/lib.rs)核验修订、输入、许可和回执，[Runtime](../crates/duplix-runtime/src/host.rs)管理实例和提交。默认在内存运行。独立重放仅需要 Core 和 [Types](../crates/duplix-types/src/lib.rs)。候选范围及尚未放行的部分见[实施记录](../spec/implementation.md)。
+[决策内核](../crates/duplix-core/src/decision.rs)通过 `step` 计算候选状态和有序意图。[Shell](../crates/duplix-shell/src/lib.rs)核验修订、输入、许可和回执，[Runtime](../crates/duplix-runtime/src/host.rs)管理实例和提交。默认在内存运行。独立重放仅需要 Core 和 [Types](../crates/duplix-types/src/lib.rs)。候选范围及尚未放行的部分见[实施记录](../spec/07-implementation.md)。
 
 [Swift 包](../Package.swift)中的 Duplix 负责 AppKit / SwiftUI 界面、异步任务调度、授权、钥匙串、网络、历史记录和实际桌面操作。DuplixCore 将平台数据转换为共享核心能处理的值，包括把控件排序结果重新绑定到原始无障碍句柄。Windows 和 Linux 尚无桌面客户端。
 
